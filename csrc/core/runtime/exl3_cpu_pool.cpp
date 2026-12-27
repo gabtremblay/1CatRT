@@ -1106,17 +1106,17 @@ extern "C" {
 OnecatStatus onecat_moe_exl3_cpu_pool_create(
     const OnecatMoeExl3CpuPoolConfigDesc* cfg, OnecatMoeExl3CpuPool* out_pool) {
   if (cfg == nullptr || out_pool == nullptr) {
-    onecat::set_last_error("onecat_moe_exl3_cpu_pool_create: null argument");
+    onecat::detail::set_last_error("onecat_moe_exl3_cpu_pool_create: null argument");
     return ONECAT_ERR_INVALID_ARG;
   }
   if (cfg->num_threads <= 0 || cfg->num_cpu_ids < 0 ||
       (cfg->num_cpu_ids > 0 && cfg->cpu_ids == nullptr)) {
-    onecat::set_last_error("onecat_moe_exl3_cpu_pool_create: invalid config");
+    onecat::detail::set_last_error("onecat_moe_exl3_cpu_pool_create: invalid config");
     return ONECAT_ERR_INVALID_ARG;
   }
   auto* pool = new (std::nothrow) OnecatMoeExl3CpuPoolImpl(onecat::exl3_cpu::select_cpu_ops());
   if (pool == nullptr) {
-    onecat::set_last_error("onecat_moe_exl3_cpu_pool_create: allocation failed");
+    onecat::detail::set_last_error("onecat_moe_exl3_cpu_pool_create: allocation failed");
     return ONECAT_ERR_OOM;
   }
   std::vector<int> ids;
@@ -1135,7 +1135,7 @@ void onecat_moe_exl3_cpu_pool_destroy(OnecatMoeExl3CpuPool pool) {
 OnecatStatus onecat_moe_exl3_cpu_pool_register_layer(
     OnecatMoeExl3CpuPool pool, const OnecatMoeExl3CpuLayerDesc* desc) {
   if (pool == nullptr || desc == nullptr || desc->cold_packed == nullptr) {
-    onecat::set_last_error("onecat_moe_exl3_cpu_pool_register_layer: null argument");
+    onecat::detail::set_last_error("onecat_moe_exl3_cpu_pool_register_layer: null argument");
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->layer_id < 0 || desc->layer_id >= onecat::exl3::kDbMaxLayers ||
@@ -1144,7 +1144,7 @@ OnecatStatus onecat_moe_exl3_cpu_pool_register_layer(
       (desc->num_suh_projs != 1 && desc->num_suh_projs != 2) ||
       desc->hidden_size <= 0 || (desc->hidden_size % 128) != 0 ||
       desc->inter_size <= 0 || (desc->inter_size % 128) != 0) {
-    onecat::set_last_error("onecat_moe_exl3_cpu_pool_register_layer: invalid layer geometry");
+    onecat::detail::set_last_error("onecat_moe_exl3_cpu_pool_register_layer: invalid layer geometry");
     return ONECAT_ERR_INVALID_ARG;
   }
   pool->register_layer(*desc);
@@ -1154,7 +1154,7 @@ OnecatStatus onecat_moe_exl3_cpu_pool_register_layer(
 OnecatStatus onecat_moe_exl3_cpu_pool_submit(
     OnecatMoeExl3CpuPool pool, const OnecatMoeExl3CpuJobDesc* desc) {
   if (pool == nullptr || desc == nullptr) {
-    onecat::set_last_error("onecat_moe_exl3_cpu_pool_submit: null argument");
+    onecat::detail::set_last_error("onecat_moe_exl3_cpu_pool_submit: null argument");
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->out_fp32 == nullptr || desc->x_fp16 == nullptr ||
@@ -1167,7 +1167,7 @@ OnecatStatus onecat_moe_exl3_cpu_pool_submit(
       (desc->num_suh_projs != 1 && desc->num_suh_projs != 2) ||
       desc->hidden_size <= 0 || (desc->hidden_size % 128) != 0 ||
       desc->inter_size <= 0 || (desc->inter_size % 128) != 0) {
-    onecat::set_last_error("onecat_moe_exl3_cpu_pool_submit: invalid job descriptor");
+    onecat::detail::set_last_error("onecat_moe_exl3_cpu_pool_submit: invalid job descriptor");
     return ONECAT_ERR_INVALID_ARG;
   }
   pool->submit(*desc);
@@ -1176,7 +1176,7 @@ OnecatStatus onecat_moe_exl3_cpu_pool_submit(
 
 OnecatStatus onecat_moe_exl3_cpu_pool_wait(OnecatMoeExl3CpuPool pool, double* out_last_ms) {
   if (pool == nullptr) {
-    onecat::set_last_error("onecat_moe_exl3_cpu_pool_wait: null pool");
+    onecat::detail::set_last_error("onecat_moe_exl3_cpu_pool_wait: null pool");
     return ONECAT_ERR_INVALID_ARG;
   }
   pool->wait();
@@ -1189,7 +1189,7 @@ OnecatStatus onecat_moe_exl3_cpu_pool_wait(OnecatMoeExl3CpuPool pool, double* ou
 OnecatStatus onecat_moe_exl3_cpu_pool_attach_doorbell(
     OnecatMoeExl3CpuPool pool, OnecatMoeExl3Doorbell db, int64_t spin_us) {
   if (pool == nullptr) {
-    onecat::set_last_error("onecat_moe_exl3_cpu_pool_attach_doorbell: null pool");
+    onecat::detail::set_last_error("onecat_moe_exl3_cpu_pool_attach_doorbell: null pool");
     return ONECAT_ERR_INVALID_ARG;
   }
   pool->attach_doorbell(db != nullptr ? db->mbx_host : nullptr, spin_us);
@@ -1199,7 +1199,7 @@ OnecatStatus onecat_moe_exl3_cpu_pool_attach_doorbell(
 OnecatStatus onecat_moe_exl3_cpu_pool_set_doorbell_armed(
     OnecatMoeExl3CpuPool pool, bool armed) {
   if (pool == nullptr) {
-    onecat::set_last_error("onecat_moe_exl3_cpu_pool_set_doorbell_armed: null pool");
+    onecat::detail::set_last_error("onecat_moe_exl3_cpu_pool_set_doorbell_armed: null pool");
     return ONECAT_ERR_INVALID_ARG;
   }
   pool->set_doorbell_armed(armed);
