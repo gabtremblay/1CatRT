@@ -127,7 +127,7 @@ struct OnecatCommImpl {
   int32_t world_size = 1;
   int32_t device_id = 0;
   bool has_nvlink_p2p = false;
-  bool has_device_comm = false;
+  bool has_all_p2p = false;
 
   // Owned for LOCAL_P2P backend (shared across all ranks in the group).
   std::shared_ptr<onecat::comm::P2PGroup> p2p_group;

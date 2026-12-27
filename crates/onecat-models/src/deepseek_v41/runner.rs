@@ -484,7 +484,7 @@ impl ModelRunner for DeepseekV41Rank {
         let _ = self.ensure_lm_head_p2p_ll_ready(comm)?;
         if let Some(tp_comm) = comm
             && (tp_comm.has_nvlink_p2p()
-                || (tp_comm.has_device_comm() && matches!(tp_comm.world_size(), 2 | 4)))
+                || (tp_comm.has_all_p2p() && matches!(tp_comm.world_size(), 2 | 4)))
         {
             ops_mhc::comm_ll_ar_mhc_transition_fp32(
                 tp_comm,

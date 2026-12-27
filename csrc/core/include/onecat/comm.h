@@ -39,8 +39,8 @@ int32_t onecat_comm_rank(OnecatComm comm);
 int32_t onecat_comm_world_size(OnecatComm comm);
 // NVLink fast-path eligibility. Direct PCIe transport returns false.
 bool onecat_comm_has_nvlink_p2p(OnecatComm comm);
-// Device-side P2P collective eligibility (NVLink, direct PCIe P2P, or host-mapped PCIe).
-bool onecat_comm_has_device_comm(OnecatComm comm);
+// Full-mesh verified direct P2P eligibility (NVLink or direct PCIe P2P; false for host-mapped PCIe).
+bool onecat_comm_has_all_p2p(OnecatComm comm);
 
 // Routes the large all-reduces of a host-mapped group (no peer access) through the copy engines
 // instead of the SM kernels: pinned host staging in chunks, a small summing kernel, the same bytes.

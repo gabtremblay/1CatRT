@@ -1323,7 +1323,7 @@ OnecatStatus onecat_comm_ll_ar_mhc_transition_fp32(
   }
   const bool p2p_ok = comm->p2p_group != nullptr &&
       (comm->has_nvlink_p2p ||
-       ((comm->world_size == 2 || comm->world_size == 4) && comm->has_device_comm));
+       ((comm->world_size == 2 || comm->world_size == 4) && comm->has_all_p2p));
   int32_t stream_sms = 0;
   if (p2p_ok &&
       onecat::comm::query_onecat_stream_sm_count(comm->device_id, stream,
@@ -1468,7 +1468,7 @@ OnecatStatus onecat_comm_ll_ar_mhc_w2_sg4_transition_fp32(
   }
   const bool p2p_ok = comm->p2p_group != nullptr &&
       (comm->has_nvlink_p2p ||
-       ((comm->world_size == 2 || comm->world_size == 4) && comm->has_device_comm));
+       ((comm->world_size == 2 || comm->world_size == 4) && comm->has_all_p2p));
   int32_t stream_sms = 0;
   if (p2p_ok && onecat::comm::query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms) != ONECAT_OK) {
     stream_sms = 0;

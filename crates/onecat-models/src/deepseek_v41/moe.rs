@@ -76,7 +76,7 @@ impl DeepseekV41Rank {
             && (1..=64).contains(&num_tokens)
             && comm.is_some_and(|c| {
                 (c.has_nvlink_p2p() && matches!(c.world_size(), 2 | 4 | 8))
-                    || (c.has_device_comm() && matches!(c.world_size(), 2 | 4))
+                    || (c.has_all_p2p() && matches!(c.world_size(), 2 | 4))
             })
     }
 

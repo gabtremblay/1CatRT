@@ -1483,7 +1483,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     impl->world_size = world_size;
     impl->device_id = dev_ids[r];
     impl->has_nvlink_p2p = (all_p2p && native_atomic_mesh) || dual_island_p2p;
-    impl->has_device_comm = group->has_device_comm();
+    impl->has_all_p2p = all_p2p;
     impl->p2p_group = group;
     handles.push_back(std::move(impl));
   }

@@ -1033,8 +1033,8 @@ impl Comm {
     }
 
     #[inline]
-    pub fn has_device_comm(&self) -> bool {
-        unsafe { ffi::onecat_comm_has_device_comm(self.raw) }
+    pub fn has_all_p2p(&self) -> bool {
+        unsafe { ffi::onecat_comm_has_all_p2p(self.raw) }
     }
 
     /// Returns `true` when this communicator was created via local P2P (NVLink, direct PCIe P2P,

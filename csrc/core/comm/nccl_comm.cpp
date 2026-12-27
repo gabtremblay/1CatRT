@@ -327,8 +327,8 @@ bool onecat_comm_has_nvlink_p2p(OnecatComm comm) {
   return comm ? comm->has_nvlink_p2p : false;
 }
 
-bool onecat_comm_has_device_comm(OnecatComm comm) {
-  return comm ? comm->has_device_comm : false;
+bool onecat_comm_has_all_p2p(OnecatComm comm) {
+  return comm ? comm->has_all_p2p : false;
 }
 
 OnecatStatus onecat_comm_all_reduce(OnecatComm comm, const void* send_buf,
