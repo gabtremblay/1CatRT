@@ -48,9 +48,10 @@ impl DeepseekV41Rank {
             let fused_tp8 = self.hidden_size == 5120
                 && comm
                     .filter(|c| {
-                        c.has_nvlink_p2p()
-                            && ((c.world_size() == 8 && (1..=8).contains(&num_tokens))
-                                || (c.world_size() == 4 && (1..=16).contains(&num_tokens)))
+                        (c.has_nvlink_p2p() && c.world_size() == 8 && (1..=8).contains(&num_tokens))
+                            || ((c.has_nvlink_p2p() || c.has_all_p2p())
+                                && c.world_size() == 4
+                                && (1..=16).contains(&num_tokens))
                     })
                     .is_some_and(|c| {
                         ops_linear::dense_fp16_compressor_tp8_m8(
@@ -350,7 +351,8 @@ impl DeepseekV41Rank {
             && self.d_dcp_q_ag.len()
                 >= 4 * (num_tokens as usize) * (self.local_q_heads as usize) * 512 * 2
             && self.d_dcp_o_lse_send.len() >= (num_tokens as usize) * 2080
-            && dcp_comm.is_some_and(|c| c.has_nvlink_p2p() && c.world_size() == 4);
+            && dcp_comm
+                .is_some_and(|c| (c.has_nvlink_p2p() || c.has_all_p2p()) && c.world_size() == 4);
 
         let ring_prep_desc = OnecatMlaRingPrepDesc {
             q_inout: self.d_q_full.as_mut_ptr(),

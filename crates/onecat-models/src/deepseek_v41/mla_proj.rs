@@ -55,8 +55,8 @@ impl DeepseekV41Rank {
         let ws_bytes = self.d_workspace.len();
 
         // Wave-10c/11f TP4/TP8-sharded QKV Chain (`M <= 24` TP4, `M <= 8` TP8):
-        let is_tp4_qkv =
-            self.tp_size == 4 && comm.is_some_and(|c| c.world_size() == 4 && c.has_nvlink_p2p());
+        let is_tp4_qkv = self.tp_size == 4
+            && comm.is_some_and(|c| c.world_size() == 4 && (c.has_nvlink_p2p() || c.has_all_p2p()));
         let qkv_max_m = if is_tp4_qkv { 24 } else { 8 };
         let wqb_n_exp = if is_tp4_qkv { 8192 } else { 4096 };
         if (1..=qkv_max_m).contains(&num_tokens)
@@ -114,7 +114,10 @@ impl DeepseekV41Rank {
                     norm_eps: DSV41_RMS_EPS,
                 };
                 let ok_sharded = comm
-                    .filter(|c| matches!(c.world_size(), 4 | 8) && c.has_nvlink_p2p())
+                    .filter(|c| {
+                        (c.has_nvlink_p2p() && matches!(c.world_size(), 4 | 8))
+                            || (c.has_all_p2p() && c.world_size() == 4)
+                    })
                     .is_some_and(|c| {
                         ops_linear::dense_fp8_qpn8_qkv_chain_tp8_m8(sess, c, &qkv_args, stream)
                             .is_ok()

@@ -105,9 +105,10 @@ impl DeepseekV41Rank {
         let ws_bytes = self.d_workspace.len();
 
         let used_tp8_mp = if let Some(c) = tp_comm.filter(|c| {
-            c.has_nvlink_p2p()
-                && ((c.world_size() == 8 && (1..=8).contains(&count))
-                    || (c.world_size() == 4 && (1..=16).contains(&count)))
+            (c.has_nvlink_p2p() && c.world_size() == 8 && (1..=8).contains(&count))
+                || ((c.has_nvlink_p2p() || c.has_all_p2p())
+                    && c.world_size() == 4
+                    && (1..=16).contains(&count))
         }) && let LinearWeight::Fp8 {
             codes,
             scales,

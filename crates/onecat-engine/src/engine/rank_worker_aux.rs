@@ -8,9 +8,10 @@ use anyhow::{Result, bail, ensure};
 use onecat_kv::{HiCacheEvictOp, HiCachePrefetchOp, StateL2DemoteOp, StateL2PromoteOp};
 use onecat_models::blocks::TIERED_OVERFLOW_GRAPH_BIT;
 use onecat_models::{
-    MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, StepInput, spec_graph_key,
+    GraphCaptureDims, MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE,
+    ModelRunner, StepInput, spec_graph_key,
 };
-use onecat_ops::{OnecatStream, device_query};
+use onecat_ops::{Comm, GraphCache, OnecatStream, Session, device_query};
 use onecat_plan::SpecAccelPolicy;
 use tracing::warn;
 
@@ -113,6 +114,95 @@ pub(super) fn sync_tiered_kv_lockstep(
     } else {
         Ok(())
     }
+}
+
+/// High-bit shift distinguishing pre-Engram split decode graph segments (`seg_idx + 1`) from
+/// the final segment (which uses the base `bucket | key_bit` key).
+const ENGRAM_SEG_KEY_SHIFT: u32 = 40;
+
+#[inline]
+fn engram_seg_key(base_key: u64, seg_idx: usize) -> u64 {
+    base_key | (((seg_idx as u64) + 1) << ENGRAM_SEG_KEY_SHIFT)
+}
+
+/// Captures a single-node decode CUDA Graph, splitting before Engram layers when the runner
+/// advertises `engram_split_layers()` so async NVMe/remote Engram fetches overlap Layer 0..13.
+pub(in super::super) fn capture_decode_graph_segments(
+    sess: &Session,
+    comm: Option<&Comm>,
+    runner: &mut dyn ModelRunner,
+    graph_cache: &GraphCache,
+    dims: GraphCaptureDims,
+    base_key: u64,
+    stream: OnecatStream,
+) -> Result<()> {
+    let splits = runner.engram_split_layers().to_vec();
+    if splits.is_empty() {
+        graph_cache.begin_capture(stream)?;
+        let fwd = runner.forward_prepared(sess, comm, dims, None, stream);
+        let end = graph_cache.end_capture(base_key, stream);
+        fwd?;
+        end?;
+        return Ok(());
+    }
+    let total_layers = runner.local_layer_count();
+    let mut start = 0usize;
+    for (seg_idx, &split_li) in splits.iter().enumerate() {
+        graph_cache.begin_capture(stream)?;
+        let fwd = runner.forward_prepared_layer_range(
+            sess,
+            comm,
+            dims,
+            start..split_li,
+            (seg_idx == 0, false),
+            stream,
+        );
+        let end = graph_cache.end_capture(engram_seg_key(base_key, seg_idx), stream);
+        fwd?;
+        end?;
+        start = split_li;
+    }
+    graph_cache.begin_capture(stream)?;
+    let fwd = runner.forward_prepared_layer_range(
+        sess,
+        comm,
+        dims,
+        start..total_layers,
+        (false, true),
+        stream,
+    );
+    let end = graph_cache.end_capture(base_key, stream);
+    fwd?;
+    end?;
+    Ok(())
+}
+
+/// Prepares and replays a single-node decode CUDA Graph, overlapping async Engram NVMe/remote
+/// fetches between split segments when `runner.engram_split_layers()` is non-empty.
+pub(super) fn replay_decode_graph(
+    ctx: &RankCtx,
+    st: &mut ActiveRankState,
+    input: &StepInput,
+    bucket: usize,
+    graph_key: u64,
+    stream: OnecatStream,
+) -> Result<()> {
+    let n_splits = st.runner.engram_split_layers().len();
+    if n_splits == 0 {
+        st.runner
+            .prepare_graph_replay(&ctx.sess, input, bucket, stream)?;
+        st.graph_cache.launch(graph_key, stream)?;
+        return Ok(());
+    }
+    st.runner
+        .prepare_graph_replay_async_engram(&ctx.sess, input, bucket, stream)?;
+    for seg_idx in 0..n_splits {
+        st.graph_cache
+            .launch(engram_seg_key(graph_key, seg_idx), stream)?;
+        st.runner.finish_engram_channel_upload(seg_idx, stream)?;
+    }
+    st.graph_cache.launch(graph_key, stream)?;
+    Ok(())
 }
 
 /// Resolves and lazily captures the decode CUDA Graph bucket for either Fast Path (`0`) or

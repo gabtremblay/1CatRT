@@ -44,7 +44,8 @@ impl DeepseekV41Rank {
         let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
         let ws_bytes = self.d_workspace.len();
         let has_ll_dcp = self.dcp_size == 4
-            && dcp_comm.is_some_and(|c| c.has_nvlink_p2p() && c.world_size() == 4);
+            && dcp_comm
+                .is_some_and(|c| (c.has_nvlink_p2p() || c.has_all_p2p()) && c.world_size() == 4);
         let use_ll_idx = has_ll_dcp
             && self.local_idx_heads == 8
             && self.idx_dim == 128
@@ -531,6 +532,9 @@ impl DeepseekV41Rank {
         //   - M <= 15 fits inside 256 KiB 32x256 1-RTT LL AG/A2A (faster than 2x P2P barrier).
         //   - M = 16..240 uses fixed `d_dcp_o_lse_recv` (+ `d_workspace` for M<=20 Split-K=2).
         //   - M > 240 (prefill) uses `d_workspace` for multi-hundred-row fused64 chunks.
+        // Direct-P2P zero-AG / zero-A2A fast path is strictly for NVLink full-mesh; on PCIe
+        // V100, SM direct-P2P reads saturate PCIe switches, whereas H-MX8-CE Copy-Engine DMA
+        // Q AllGather cuts 4K prefill attention latency by ~28% (-1.09s).
         let use_direct_p2p = use_dcp
             && active_dcp == 4
             && (total >= 16 || (self.local_q_heads == 8 && total >= 1))

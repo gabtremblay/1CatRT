@@ -26,11 +26,11 @@ use super::types::{
 };
 
 #[path = "rank_worker_aux.rs"]
-mod rank_worker_aux;
+pub(super) mod rank_worker_aux;
 use rank_worker_aux::{
     execute_hicache_evicts_lockstep, execute_hicache_prefetches_lockstep,
     execute_state_l2_demotes_lockstep, execute_state_l2_promotes_lockstep,
-    execute_state_slab_to_hicache_handoff_lockstep, prepare_step_lockstep,
+    execute_state_slab_to_hicache_handoff_lockstep, prepare_step_lockstep, replay_decode_graph,
     resolve_decode_graph_key, resolve_mtp_graph_bucket, run_mtp_prefill_sync,
     sync_tiered_kv_lockstep,
 };
@@ -585,9 +585,7 @@ fn execute_rank_step(
 
     match replay_graph {
         Some((bucket, graph_key)) => {
-            st.runner
-                .prepare_graph_replay(&ctx.sess, &step.input, bucket, stream)?;
-            st.graph_cache.launch(graph_key, stream)?;
+            replay_decode_graph(ctx, st, &step.input, bucket, graph_key, stream)?;
         }
         None => {
             prepare_step_lockstep(ctx, st, &step.input, stream)?;

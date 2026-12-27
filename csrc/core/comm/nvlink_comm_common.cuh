@@ -318,6 +318,36 @@ struct P2PGroup {
   // Copy-engine all-reduce of a host-mapped group; empty until a rank switches it on.
   CopyPath copy_path;
 
+  // Hierarchical PCIe P2P Copy-Engine H-MX8 state (TP2/TP4 eager large payloads).
+  struct Hmx8State {
+    bool enabled = false;
+    int32_t pix_order[4] = {0, 1, 2, 3};
+    int32_t logical_rank[4] = {0, 1, 2, 3};
+    char* peer_bases[4] = {};
+    float* local_fp32_accum[4] = {};
+    uint32_t seq[4] = {};
+
+    void release_rank(int32_t r) {
+      if (r < 0 || r >= 4) return;
+      if (peer_bases[r]) {
+        (void)cudaFree(peer_bases[r]);
+        peer_bases[r] = nullptr;
+      }
+      if (local_fp32_accum[r]) {
+        (void)cudaFree(local_fp32_accum[r]);
+        local_fp32_accum[r] = nullptr;
+      }
+    }
+    void release_all(const int32_t* dev_ids, int32_t w) {
+      enabled = false;
+      for (int32_t r = 0; r < w && r < 4; ++r) {
+        detail::ScopedDevice sd(dev_ids[r]);
+        release_rank(r);
+      }
+    }
+  };
+  Hmx8State hmx8;
+
   // AllGather & Direct-P2P pointer exchange coordination + graph-safe cache.
   struct P2pPtrPairCache {
     const void* self_p0 = nullptr;
@@ -387,6 +417,7 @@ struct P2PGroup {
       if (dev_tables[r]) (void)cudaFree(dev_tables[r]);
       if (fallback_stage[r]) (void)cudaFree(fallback_stage[r]);
       copy_path.release_rank(r);
+      hmx8.release_rank(r);
       for (int32_t p = 0; p < world_size; ++p) {
         if (mailboxes[r][p].ready_ev) {
           (void)cudaEventDestroy(mailboxes[r][p].ready_ev);
@@ -1362,5 +1393,13 @@ __global__ __launch_bounds__(kAgLlThreads, 4) void p2p_broadcast_ll_kernel(
   }
   if (threadIdx.x == 0) *ag_ptr = gen;
 }
+
+OnecatStatus p2p_hmx8_init(P2PGroup& g);
+void preload_comm_hmx8_module();
+bool p2p_hmx8_try_all_reduce(OnecatComm comm, const void* send_buf, void* recv_buf, size_t count,
+                             OnecatDtype dtype, OnecatStream stream, OnecatStatus* out_status);
+bool p2p_hmx8_try_all_gather(OnecatComm comm, const void* send_buf, void* recv_buf,
+                             size_t send_count, OnecatDtype dtype, OnecatStream stream,
+                             OnecatStatus* out_status);
 
 }  // namespace onecat::comm

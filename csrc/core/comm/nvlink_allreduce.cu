@@ -1298,7 +1298,9 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
     return ONECAT_OK;
   }
 
-  if (dtype == ONECAT_DTYPE_FP16 && g.all_p2p && comm->has_nvlink_p2p && W == 4 &&
+  OnecatStatus hmx_st = ONECAT_OK;
+  if (p2p_hmx8_try_all_reduce(comm, send_buf, recv_buf, count, dtype, stream, &hmx_st)) return hmx_st;
+  if (dtype == ONECAT_DTYPE_FP16 && g.all_p2p && W == 4 &&
       ptrs_vec16 && (count & 31u) == 0u && count >= 1048576u) {
     constexpr size_t kMaxSliceU4 = ((kStageSlotBytes / sizeof(uint4)) - 2u) / 3u;
     const size_t total_per_rank = count >> 5;
@@ -1392,10 +1394,12 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
       ONECAT_CUDA_CHECK(cudaGetLastError());
       return ONECAT_OK;
     }
+    OnecatStatus hmx_ag_st = ONECAT_OK;
+    if (p2p_hmx8_try_all_gather(comm, send_buf, recv_buf, send_count, dtype, stream, &hmx_ag_st)) return hmx_ag_st;
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
     const bool is_capturing = (cudaStreamIsCapturing(cu_stream, &cap_st) == cudaSuccess &&
                                cap_st != cudaStreamCaptureStatusNone);
-    if (g.all_p2p && comm->has_nvlink_p2p && W == 4 && slice_bytes >= (1024u * 1024u) &&
+    if (g.all_p2p && W == 4 && slice_bytes >= (1024u * 1024u) &&
         (slice_bytes & 15u) == 0u && ptrs_a16 && !is_capturing) {
       const void* p0[kMaxP2PRanks] = {};
       void *p1[kMaxP2PRanks] = {}, *p2[kMaxP2PRanks] = {};

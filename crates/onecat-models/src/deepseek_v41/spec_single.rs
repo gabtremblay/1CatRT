@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{Comm, DeviceMutPtr, GraphCache, OnecatStream, Session};
+use onecat_ops::{
+    Comm, DeviceBuffer, DeviceMutPtr, GraphCache, OnecatStream, Session, device_query,
+};
 use onecat_plan::model_config::ModelSources;
 use onecat_plan::{AccelDecision, SM70ExecutionPlan, SpecAccelPolicy};
 use tracing::{info, warn};
@@ -24,7 +26,7 @@ use super::types::{
     DSPARK_META_OFF_TOKENS, DSPARK_NOISE_TOKEN_ID,
 };
 
-const SINGLE_NODE_DSPARK_VRAM_RESERVE_BYTES: usize = 2_350_000_000;
+const SINGLE_NODE_DSPARK_VRAM_RESERVE_BYTES: usize = 2_180_000_000;
 
 fn dspark_disabled_by_env() -> bool {
     std::env::var("ONECAT_EXL3_NO_DSPARK")
@@ -90,7 +92,7 @@ pub(super) fn stage_headroom_bytes(
     extra_dspark_reserve: usize,
 ) -> u64 {
     if has_exl3_bank {
-        805_306_368 + extra_dspark_reserve as u64
+        301_989_888 + extra_dspark_reserve as u64
     } else if has_lm_head {
         5_368_709_120
     } else {
@@ -98,7 +100,77 @@ pub(super) fn stage_headroom_bytes(
     }
 }
 
-/// Optionally loads the DeepSeek-V4.1 vision tower on stage 0.
+/// Bounds prefix-snapshot ring VRAM in EXL3 hybrid mode and allocates `c2_partial_states`
+/// and `win_ring_caches` before EXL3 bank sizing so Hot EXL3 sees exact remaining VRAM.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn alloc_dsv41_state_rings(
+    sess: &Session,
+    plan: &SM70ExecutionPlan,
+    is_exl3_hybrid: bool,
+    headroom_bytes: u64,
+    active_state_slots: usize,
+    num_layers: usize,
+    num_c2_states: usize,
+    stream: OnecatStream,
+) -> Result<(usize, Vec<DeviceBuffer>, Vec<DeviceBuffer>)> {
+    let pre_ring_info = device_query(sess.device_id())?;
+    let prefix_vram = if is_exl3_hybrid {
+        pre_ring_info
+            .free_vram_bytes
+            .min(headroom_bytes.saturating_add(128 * 1024 * 1024))
+    } else {
+        pre_ring_info.free_vram_bytes
+    };
+    let num_prefix_slots = super::types::resolve_dsv41_prefix_snapshot_slots(
+        plan.enable_prefix_cache && plan.scheduler.pd_role != onecat_plan::PdRole::Decode,
+        prefix_vram,
+        headroom_bytes,
+        active_state_slots,
+        num_layers,
+        num_c2_states,
+        plan.scheduler.prefix_state_vram_ratio,
+    );
+    let total_state_slots = active_state_slots + num_prefix_slots;
+    let mut c2_partial_states = Vec::with_capacity(num_c2_states);
+    for _ in 0..num_c2_states {
+        c2_partial_states.push(sess.alloc_zeroed(total_state_slots * 2 * 512 * 4, stream)?);
+    }
+    let win_ring_bytes = total_state_slots * (super::types::DSV41_WIN_RING_LEN as usize) * 512 * 2;
+    let mut win_ring_caches = Vec::with_capacity(num_layers);
+    for _ in 0..num_layers {
+        win_ring_caches.push(sess.alloc_zeroed(win_ring_bytes, stream)?);
+    }
+    Ok((num_prefix_slots, c2_partial_states, win_ring_caches))
+}
+
+/// Sizes INT8+DCP KV blocks to remaining post-load VRAM (aligned to `dcp_size`).
+pub(super) fn compute_dsv41_kv_blocks(
+    sess: &Session,
+    comp_cache_ratios: &[i32],
+    block_size: i32,
+    dcp_size: usize,
+    headroom_bytes: u64,
+) -> Result<usize> {
+    let bytes_per_phys: usize = comp_cache_ratios
+        .iter()
+        .map(|&r| ((block_size / r.max(1)) as usize) * (512 + 8 * 4 + 128 + 2 * 4))
+        .sum();
+    let avail = device_query(sess.device_id())?
+        .free_vram_bytes
+        .saturating_sub(headroom_bytes);
+    let max_safe_phys = (avail as usize)
+        .checked_div(bytes_per_phys)
+        .unwrap_or(65_536);
+    let raw_virt = max_safe_phys
+        .saturating_sub(1)
+        .saturating_mul(dcp_size)
+        .min(2_250_000);
+    let usable = (raw_virt / dcp_size) * dcp_size;
+    onecat_plan::VramBudget::require_blocks(usable + 1, 16)?;
+    Ok(usable)
+}
+
+/// Optionally loads the DeepSeek-V4.1 vision tower on stage 0 (opt-out via `ONECAT_DISABLE_VISION=1`).
 pub(super) fn maybe_load_dsv41_vision(
     start_layer: usize,
     sess: &Session,
@@ -106,7 +178,11 @@ pub(super) fn maybe_load_dsv41_vision(
     hidden_size: i32,
     stream: OnecatStream,
 ) -> Result<Option<Box<onecat_vision::deepseek_vit::DeepseekV41VisionTower>>> {
-    if start_layer != 0 {
+    if start_layer != 0
+        || std::env::var("ONECAT_DISABLE_VISION")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+    {
         return Ok(None);
     }
     Ok(
@@ -126,6 +202,7 @@ impl DeepseekV41Rank {
     pub(super) fn init_single_node_spec(
         &mut self,
         sess: &Session,
+        comm: Option<&Comm>,
         plan: &SM70ExecutionPlan,
         dspark_dir: Option<&Path>,
     ) -> Result<()> {
@@ -134,7 +211,7 @@ impl DeepseekV41Rank {
         }
         let k = plan.mtp_steps.clamp(1, DSPARK_BLOCK_SIZE);
         if let Some(dir) = dspark_dir {
-            match self.load_dspark(sess, None, dir, 4) {
+            match self.load_dspark(sess, comm, dir, 4) {
                 Ok(true) => {
                     self.spec_max_steps = k;
                     self.spec_capture_k = k;
@@ -152,7 +229,7 @@ impl DeepseekV41Rank {
                     warn!(
                         rank = self.rank,
                         dir = %dir.display(),
-                        error = %e,
+                        error = %format!("{e:#}"),
                         "single-node DSpark5 load failed; falling back to N-gram lookup drafter"
                     );
                 }

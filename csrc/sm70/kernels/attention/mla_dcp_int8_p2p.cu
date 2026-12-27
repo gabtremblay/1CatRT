@@ -1291,7 +1291,8 @@ OnecatStatus onecat_attn_mla_dcp_int8_ll_fused(
   const bool is_h16 = (lh == 16);
   const int32_t max_m = is_h16 ? 32 : 64;
   if (comm->world_size != 4 || comm->p2p_group == nullptr ||
-      !comm->has_nvlink_p2p || (lh != 8 && lh != 16) ||
+      !(comm->has_nvlink_p2p || comm->p2p_group->all_p2p) ||
+      (lh != 8 && lh != 16) ||
       attn_desc->head_dim != 512 || attn_desc->dcp_size != 4 ||
       attn_desc->dcp_rank != comm->rank || attn_desc->ratio < 0 || m > max_m ||
       combine_desc->num_tokens != m || combine_desc->num_q_heads != lh ||

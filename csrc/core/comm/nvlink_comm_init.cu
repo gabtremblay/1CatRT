@@ -968,8 +968,8 @@ bool p2p_exchange_3ptrs(OnecatComm comm, const void* p0, void* p1, void* p2,
   }
   auto& g = *comm->p2p_group;
   const int32_t W = g.world_size;
-  if (!comm->has_nvlink_p2p || W <= 1 || W > kMaxP2PRanks || comm->rank < 0 ||
-      comm->rank >= W) {
+  if (!(comm->has_nvlink_p2p || g.all_p2p) || W <= 1 || W > kMaxP2PRanks ||
+      comm->rank < 0 || comm->rank >= W) {
     return false;
   }
   g.xchg_p0[comm->rank] = p0;
@@ -995,8 +995,8 @@ bool p2p_exchange_3ptrs_cached(OnecatComm comm, const void* p0, void* p1,
   auto& g = *comm->p2p_group;
   const int32_t W = g.world_size;
   const int32_t self = comm->rank;
-  if (!comm->has_nvlink_p2p || W <= 1 || W > kMaxP2PRanks || self < 0 ||
-      self >= W) {
+  if (!(comm->has_nvlink_p2p || g.all_p2p) || W <= 1 || W > kMaxP2PRanks ||
+      self < 0 || self >= W) {
     return false;
   }
   const ptrdiff_t off2 =
@@ -1209,10 +1209,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
 
   bool host_mapped = false;
   if (all_p2p && !native_atomic_mesh) {
-    std::fprintf(stderr,
-                 "[1cat-comm] TP=%d using verified direct PCIe P2P collectives "
-                 "(NVLink fast paths disabled)\n",
-                 world_size);
+    (void)onecat::comm::p2p_hmx8_init(*group);
   } else if (!all_p2p && !dual_island_p2p) {
     bool all_can_map = true;
     for (int32_t r = 0; r < world_size; ++r) {
@@ -1459,6 +1456,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       onecat::comm::preload_comm_direct_push_module(world_size);
       onecat::comm::preload_comm_sandwich_norm_module(world_size);
       onecat::comm::preload_comm_prefill_sandwich_module(world_size);
+      if (group->hmx8.enabled) onecat::comm::preload_comm_hmx8_module();
       if (world_size == 8) {
         onecat::comm::preload_comm_bridge8_module();
       }

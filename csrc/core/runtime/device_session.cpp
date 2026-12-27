@@ -4,12 +4,17 @@
 #include "runtime/internal.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
+
+namespace {
+std::atomic<bool> g_blocking_sync_enabled{false};
+}  // namespace
 
 struct OnecatEventImpl {
   cudaEvent_t event = nullptr;
@@ -390,6 +395,31 @@ OnecatStatus onecat_device_query(int32_t device_id,
   return ONECAT_OK;
 }
 
+OnecatStatus onecat_device_set_blocking_sync(int32_t device_id) {
+  int32_t count = 0;
+  OnecatStatus st = onecat_device_count(&count);
+  if (st != ONECAT_OK) {
+    return st;
+  }
+  if (device_id < 0 || device_id >= count) {
+    onecat::detail::set_last_error(
+        "onecat_device_set_blocking_sync: device_id %d out of range [0, %d)",
+        device_id, count);
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice sd(device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  cudaError_t err = cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
+  if (err == cudaErrorSetOnActiveProcess) {
+    (void)cudaGetLastError();
+    g_blocking_sync_enabled.store(true, std::memory_order_release);
+    return ONECAT_OK;
+  }
+  ONECAT_CUDA_CHECK(err);
+  g_blocking_sync_enabled.store(true, std::memory_order_release);
+  return ONECAT_OK;
+}
+
 OnecatStatus onecat_session_create(int32_t device_id, OnecatSession* out_sess) {
   if (!out_sess) {
     onecat::detail::set_last_error("onecat_session_create: out_sess is NULL");
@@ -640,8 +670,11 @@ OnecatStatus onecat_event_create(OnecatSession sess, bool enable_timing,
   impl->device_id = sess->device_id;
   impl->timing_enabled = enable_timing;
 
-  const unsigned int flags =
+  unsigned int flags =
       enable_timing ? cudaEventDefault : cudaEventDisableTiming;
+  if (g_blocking_sync_enabled.load(std::memory_order_acquire)) {
+    flags |= cudaEventBlockingSync;
+  }
   ONECAT_CUDA_CHECK(cudaEventCreateWithFlags(&impl->event, flags));
 
   *out_event = impl.release();

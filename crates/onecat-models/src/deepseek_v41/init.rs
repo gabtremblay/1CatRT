@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mla as ops_mla;
-use onecat_ops::{DeviceMutPtr, DevicePtr, Event, PinnedBuf, Session, Stream, device_query};
+use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, Event, PinnedBuf, Session, Stream};
 use onecat_plan::{AccelDecision, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy};
 use onecat_weights::WeightArena;
 use tracing::info;
@@ -22,8 +22,8 @@ use super::engram_host::{EngramDmaRing, load_shared_engram_host};
 use super::types::{
     DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, DSV41_CAND_TOPK_BLOCKS,
     DSV41_DCP_CHUNK_ROWS, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_INDEX_TOPK,
-    DSV41_PREFIX_SNAPSHOT_SLOTS_MAX, DSV41_WIN_RING_LEN, PP_ASYNC_MAX_TOKENS, PipelineStageConfig,
-    dsv41_engram_channel, resolve_dsv41_prefix_snapshot_slots,
+    DSV41_PREFIX_SNAPSHOT_SLOTS_MAX, PP_ASYNC_MAX_TOKENS, PipelineStageConfig,
+    dsv41_engram_channel,
 };
 use super::weights::{BoundStageLayers, StageKvTopology, bind_stage_layers, prepack_stage_weights};
 use super::{DeepseekV41Rank, EngramChannel};
@@ -31,16 +31,29 @@ use super::{DeepseekV41Rank, EngramChannel};
 impl DeepseekV41Rank {
     pub fn new(
         sess: &Session,
+        comm: Option<&Comm>,
         arena: WeightArena,
         model_cfg: &ModelConfig,
         plan: &SM70ExecutionPlan,
         rank: usize,
     ) -> Result<Self> {
-        Self::new_with_pp(sess, arena, model_cfg, plan, rank, None)
+        Self::load_with_comm(sess, comm, arena, model_cfg, plan, rank, None)
     }
 
     pub fn new_with_pp(
         sess: &Session,
+        arena: WeightArena,
+        model_cfg: &ModelConfig,
+        plan: &SM70ExecutionPlan,
+        rank: usize,
+        pp_cfg: Option<PipelineStageConfig>,
+    ) -> Result<Self> {
+        Self::load_with_comm(sess, None, arena, model_cfg, plan, rank, pp_cfg)
+    }
+
+    fn load_with_comm(
+        sess: &Session,
+        tp_comm: Option<&Comm>,
         arena: WeightArena,
         model_cfg: &ModelConfig,
         plan: &SM70ExecutionPlan,
@@ -492,7 +505,11 @@ impl DeepseekV41Rank {
                 + (hidden_size as usize).max(2 * moe_inter_local as usize))
             * 2
             + 8 * 1024 * 1024;
-        let ws_alloc_bytes = (160 * 1024 * 1024).max(moe_ws_need.min(320 * 1024 * 1024));
+        let ws_alloc_bytes = if is_exl3_hybrid {
+            96 * 1024 * 1024
+        } else {
+            (160 * 1024 * 1024).max(moe_ws_need.min(320 * 1024 * 1024))
+        };
         let d_workspace = sess.alloc_buffer(ws_alloc_bytes)?;
         let d_shared_workspace = sess.alloc_buffer(16 * 1024 * 1024)?;
         let shared_stream = Stream::new(sess, false)?;
@@ -518,7 +535,30 @@ impl DeepseekV41Rank {
                 has_lm_head,
                 &model_cfg.sources,
             );
-        let exl3_bank = super::exl3_prefill::maybe_load_exl3_bank(
+        let headroom_bytes = super::spec_single::stage_headroom_bytes(
+            is_exl3_hybrid,
+            has_lm_head,
+            extra_dspark_reserve,
+        );
+        let dsv41_vision = super::spec_single::maybe_load_dsv41_vision(
+            start_layer,
+            sess,
+            &model_cfg.sources.model_dir,
+            hidden_size,
+            stream,
+        )?;
+        let (num_prefix_slots, c2_partial_states, win_ring_caches) =
+            super::spec_single::alloc_dsv41_state_rings(
+                sess,
+                plan,
+                is_exl3_hybrid,
+                headroom_bytes,
+                active_state_slots,
+                layers.len(),
+                num_c2_states,
+                stream,
+            )?;
+        let exl3_bank = super::exl3_loader::maybe_load_exl3_bank(
             is_exl3_hybrid,
             sess,
             model_cfg,
@@ -530,61 +570,17 @@ impl DeepseekV41Rank {
             num_experts,
             top_k,
             max_step_tokens,
-            extra_dspark_reserve,
+            headroom_bytes as usize,
             stream,
         )?;
-        let headroom_bytes = super::spec_single::stage_headroom_bytes(
-            exl3_bank.is_some(),
-            has_lm_head,
-            extra_dspark_reserve,
-        );
-        let dsv41_vision = super::spec_single::maybe_load_dsv41_vision(
-            start_layer,
-            sess,
-            &model_cfg.sources.model_dir,
-            hidden_size,
-            stream,
-        )?;
-        let pre_ring_info = device_query(sess.device_id())?;
-        let num_prefix_slots = resolve_dsv41_prefix_snapshot_slots(
-            plan.enable_prefix_cache && plan.scheduler.pd_role != onecat_plan::PdRole::Decode,
-            pre_ring_info.free_vram_bytes,
-            headroom_bytes,
-            active_state_slots,
-            layers.len(),
-            num_c2_states,
-            plan.scheduler.prefix_state_vram_ratio,
-        );
-        let total_state_slots = active_state_slots + num_prefix_slots;
-        let mut c2_partial_states = Vec::with_capacity(num_c2_states);
-        for _ in 0..num_c2_states {
-            c2_partial_states.push(sess.alloc_zeroed(total_state_slots * 2 * 512 * 4, stream)?);
-        }
-        let win_ring_bytes_per_layer = total_state_slots * (DSV41_WIN_RING_LEN as usize) * 512 * 2;
-        let mut win_ring_caches = Vec::with_capacity(layers.len());
-        for _ in 0..layers.len() {
-            win_ring_caches.push(sess.alloc_zeroed(win_ring_bytes_per_layer, stream)?);
-        }
 
-        // Per-physical-block INT8 compressed KV (512B + 32B scales = 544B/row) +
-        // INT8 indexer K (128B + 8B scales = 136B/row) = 680B/comp_row.
-        let mut bytes_per_phys_block = 0usize;
-        for &r in &comp_cache_ratios {
-            let comp_bs = (block_size / r.max(1)) as usize;
-            bytes_per_phys_block += comp_bs * (512 + 8 * 4 + 128 + 2 * 4);
-        }
-        let dev_info = device_query(sess.device_id())?;
-        let avail_for_kv = dev_info.free_vram_bytes.saturating_sub(headroom_bytes);
-        let max_safe_phys = (avail_for_kv as usize)
-            .checked_div(bytes_per_phys_block)
-            .unwrap_or(65_536);
-        let max_safe_virt = max_safe_phys.saturating_sub(1).saturating_mul(dcp_size);
-        // Size INT8+DCP KV directly to actual post-load free VRAM (up to 2.25M blocks = 36M tokens),
-        // rather than clamping down to the conservative pre-load weight estimate.
-        let raw_usable_virt = max_safe_virt.min(2_250_000);
-        // Align usable virtual blocks to a multiple of `dcp_size` so all shards are balanced.
-        let usable_kv_blocks = (raw_usable_virt / dcp_size) * dcp_size;
-        onecat_plan::VramBudget::require_blocks(usable_kv_blocks + 1, 16)?;
+        let usable_kv_blocks = super::spec_single::compute_dsv41_kv_blocks(
+            sess,
+            &comp_cache_ratios,
+            block_size,
+            dcp_size,
+            headroom_bytes,
+        )?;
         let dummy_kv_block = usable_kv_blocks as i32;
         let phys_usable_blocks = usable_kv_blocks / dcp_size;
         let phys_dummy_kv_block = phys_usable_blocks as i32;
@@ -794,7 +790,7 @@ impl DeepseekV41Rank {
             spec_capture_k: 1,
             spec_max_steps: 0,
         };
-        rank_obj.init_single_node_spec(sess, plan, single_node_dspark_dir.as_deref())?;
+        rank_obj.init_single_node_spec(sess, tp_comm, plan, single_node_dspark_dir.as_deref())?;
         Ok(rank_obj)
     }
 }

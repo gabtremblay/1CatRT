@@ -63,9 +63,8 @@ impl ModelRunner for DeepseekV41Rank {
             self.pending_prefill_aux = None;
             self.dspark_clear_aux_capture();
         }
-        // Overlap CPU Engram pread with Layer 0 GPU compute during eager prefill (M > 32)!
-        let async_engram = input.num_tokens > 32;
-        self.prepare_engram_rows(input, input.num_tokens as usize, async_engram, stream)?;
+        // Overlap CPU/NVMe Engram fetches with Layer 0..13 GPU compute on all eager steps.
+        self.prepare_engram_rows(input, input.num_tokens as usize, true, stream)?;
         self.prepare_exl3_for_step(input.num_tokens as usize, stream)?;
         self.step_io.upload_step(input, |s| s, stream)
     }
@@ -126,6 +125,67 @@ impl ModelRunner for DeepseekV41Rank {
             |s| s,
             stream,
         )
+    }
+
+    fn engram_split_layers(&self) -> &[usize] {
+        static SPLIT_L1_L14: [usize; 2] = [1, 14];
+        if self.engram_channels.len() == 2
+            && self.layers.len() > 14
+            && self.layers[1].engram.is_some()
+            && self.layers[14].engram.is_some()
+            && self
+                .engram_channels
+                .iter()
+                .any(|c| !c.host.is_100pct_local())
+        {
+            &SPLIT_L1_L14
+        } else {
+            &[]
+        }
+    }
+
+    fn local_layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    fn prepare_graph_replay_async_engram(
+        &mut self,
+        sess: &Session,
+        input: &StepInput,
+        bucket_size: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.end_verify_capture();
+        DeepseekV41Rank::prepare_graph_replay_async_engram(self, sess, input, bucket_size, stream)
+    }
+
+    fn finish_engram_channel_upload(&self, channel_idx: usize, stream: OnecatStream) -> Result<()> {
+        DeepseekV41Rank::finish_engram_channel_upload(self, channel_idx, stream)
+    }
+
+    fn forward_prepared_layer_range(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        dims: GraphCaptureDims,
+        range: std::ops::Range<usize>,
+        (do_ingress, do_egress): (bool, bool),
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let _ = DeepseekV41Rank::forward_prepared_layer_range(
+            self,
+            sess,
+            comm,
+            dims,
+            None,
+            range.start,
+            range.end,
+            do_ingress,
+            do_egress,
+            None,
+            stream,
+        )?;
+        Ok(())
     }
 
     fn forward_prepared(
@@ -313,6 +373,23 @@ impl ModelRunner for DeepseekV41Rank {
         DSPARK_MAX_DRAFT_BATCH.min(self.step_io.max_batch)
     }
 
+    fn max_decode_graph_batch(&self) -> Option<usize> {
+        self.exl3_bank
+            .as_ref()
+            .map(|b| b.doorbell_max_tokens.max(1) as usize)
+    }
+
+    fn spec_capture_widths_for_bucket(&self, bucket_size: usize) -> Vec<usize> {
+        let base = self.spec_capture_widths();
+        let Some(bank) = self.exl3_bank.as_ref() else {
+            return base;
+        };
+        let cap = bank.doorbell_max_tokens.max(1) as usize;
+        base.into_iter()
+            .filter(|&k| bucket_size.saturating_mul(k + 1) <= cap)
+            .collect()
+    }
+
     #[inline]
     fn set_mtp_capture_width(&mut self, k: usize) {
         let max_k = self.mtp_steps().max(1);
@@ -494,13 +571,15 @@ impl ModelRunner for DeepseekV41Rank {
                 },
                 stream,
             )?;
-            if tp_comm.has_nvlink_p2p() && matches!(tp_comm.world_size(), 4 | 8) {
+            if (tp_comm.has_nvlink_p2p() && matches!(tp_comm.world_size(), 4 | 8))
+                || (tp_comm.has_all_p2p() && tp_comm.world_size() == 4)
+            {
                 self.preload_tp8_sharded_modules(sess, tp_comm, stream)?;
             }
         }
         if self.dcp_size == 4
             && let Some(dcp_comm) = self.dcp_comm.as_ref().or(comm)
-            && dcp_comm.has_nvlink_p2p()
+            && (dcp_comm.has_nvlink_p2p() || dcp_comm.has_all_p2p())
         {
             self.warmup_dcp_p2p(sess, dcp_comm, stream)?;
         }

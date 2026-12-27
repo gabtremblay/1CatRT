@@ -246,22 +246,24 @@ impl DeepseekV41Rank {
             false,
             stream,
         )?;
-        for out_ptr in [
-            self.d_dcp_o_lse_recv.as_mut_ptr(),
-            self.d_workspace.as_mut_ptr(),
-        ] {
-            if !out_ptr.is_null() {
-                ops_mla::attn_mla_dcp_int8_p2p(
-                    sess,
-                    dcp_comm,
-                    &OnecatMlaDcpInt8AttnDesc {
-                        q_fp16: self.d_q_full.as_ptr(),
-                        out_local_fp16: out_ptr,
-                        num_tokens: 0,
-                        ..Default::default()
-                    },
-                    stream,
-                )?;
+        if dcp_comm.has_nvlink_p2p() || dcp_comm.has_all_p2p() {
+            for out_ptr in [
+                self.d_dcp_o_lse_recv.as_mut_ptr(),
+                self.d_workspace.as_mut_ptr(),
+            ] {
+                if !out_ptr.is_null() {
+                    ops_mla::attn_mla_dcp_int8_p2p(
+                        sess,
+                        dcp_comm,
+                        &OnecatMlaDcpInt8AttnDesc {
+                            q_fp16: self.d_q_full.as_ptr(),
+                            out_local_fp16: out_ptr,
+                            num_tokens: 0,
+                            ..Default::default()
+                        },
+                        stream,
+                    )?;
+                }
             }
         }
         Ok(())

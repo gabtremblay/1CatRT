@@ -739,3 +739,59 @@ fn sjf_short_request_fast_lane_and_tight_lpm_wait_and_queue_telemetry() {
     assert!(sched.last_queue_wait_ms() >= 0.0 && sched.last_queue_wait_ms().is_finite());
     assert!(sched.avg_queue_wait_ms() >= 0.0 && sched.avg_queue_wait_ms().is_finite());
 }
+
+#[test]
+fn deepseek_v41_in_place_mtp_slots_schedule_and_commit_at_full_concurrency() {
+    let tok = dummy_tokenizer();
+    let kv = PagedKvPool::new(128, 16, false);
+    // DeepSeek-V4.1 exposes exactly `max_concurrency` in-place state slots (4).
+    let mut sched = ContinuousScheduler::new(kv, 4, 4, 64, 256, false, 5, 4, vec![127])
+        .with_model_family(ModelFamily::DeepseekV41)
+        .with_spec_dynamic(false);
+
+    let mut _rxs = Vec::new();
+    for id in 1..=4u64 {
+        let base = (id as i32) * 10;
+        let (req, rx) = make_req(id, vec![base, base + 1, base + 2, base + 3], 6, None, 0);
+        sched.enqueue(req);
+        _rxs.push(rx);
+    }
+    let Some(ScheduledWork::Standard(prefill)) = sched.schedule_next() else {
+        panic!("expected batched prefill step for all 4 sequences");
+    };
+    assert_eq!(prefill.seqs.len(), 4);
+    sched.commit_step(&prefill, &[10, 10, 10, 10], &tok);
+    assert_eq!(sched.running_count(), 4);
+    assert_eq!(sched.free_gdn_slots.len(), 0);
+
+    // Even with zero free GDN slots, in-place MTP must schedule k=5 across all 4 sequences.
+    let Some(ScheduledWork::MtpRound(mtp)) = sched.schedule_next() else {
+        panic!("expected MtpRound for DeepseekV41 at full concurrency");
+    };
+    assert_eq!(mtp.round.mtp_steps, 5);
+    assert_eq!(mtp.seq_ids.len(), 4);
+    for (i, seq) in sched.running.iter().enumerate() {
+        assert_eq!(
+            &mtp.round.out_state_slots[i * 6..(i + 1) * 6],
+            &[seq.gdn_slot; 6]
+        );
+    }
+
+    // Partial accept (j = 2 -> +3 tokens -> total 4/6), verify slots stay intact and no leak!
+    let drafts = [20, 21, 22, 23, 24].repeat(4);
+    let verify = [20, 21, 99, 23, 24, 25].repeat(4);
+    let (stats, _sync) = sched.commit_mtp_round(&mtp, &drafts, &verify, Some(4), &tok);
+    assert_eq!(stats.mtp_rounds, 4);
+    assert_eq!(sched.running_count(), 4);
+    assert_eq!(sched.free_gdn_slots.len(), 0);
+
+    // Second MTP round accepts remaining 2 tokens -> finishes all 4 sequences cleanly!
+    let Some(ScheduledWork::MtpRound(mtp2)) = sched.schedule_next() else {
+        panic!("expected second MtpRound for DeepseekV41");
+    };
+    let (stats2, _sync2) = sched.commit_mtp_round(&mtp2, &drafts, &verify, Some(4), &tok);
+    assert_eq!(stats2.mtp_rounds, 4);
+    assert_eq!(sched.running_count(), 0);
+    // Exactly the 4 original slots are returned — zero leaks and zero duplicates.
+    assert_eq!(sched.free_gdn_slots.len(), 4);
+}

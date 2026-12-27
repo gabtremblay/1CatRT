@@ -190,6 +190,10 @@ pub fn device_query(device_id: i32) -> Result<DeviceInfo> {
     Ok(DeviceInfo::from(raw))
 }
 
+pub fn device_set_blocking_sync(device_id: i32) -> Result<()> {
+    check(unsafe { ffi::onecat_device_set_blocking_sync(device_id) })
+}
+
 pub fn probe_all_devices() -> Result<Vec<DeviceInfo>> {
     let n = device_count()?;
     let mut out = Vec::with_capacity(n.max(0) as usize);

@@ -94,22 +94,31 @@ impl ContinuousScheduler {
                 .ensure_slots_into(seq_id, base_len, k1, &mut verify_slot_mapping)
                 .is_err()
             {
-                for s in out_state_slots {
-                    self.free_gdn_slots.push_back(s);
+                if !self.in_place_mtp_state_slots {
+                    for s in out_state_slots {
+                        self.free_gdn_slots.push_back(s);
+                    }
                 }
                 return None;
             }
             if !self.kv_pool.last_evicted_hashes().is_empty() {
                 self.sync_hybrid_evictions();
             }
-            for _ in 0..k1 {
-                let Some(slot) = self.free_gdn_slots.pop_front() else {
-                    for s in out_state_slots {
-                        self.free_gdn_slots.push_back(s);
-                    }
-                    return None;
-                };
-                out_state_slots.push(slot);
+            if self.in_place_mtp_state_slots {
+                let slot = self.running[idx].gdn_slot;
+                for _ in 0..k1 {
+                    out_state_slots.push(slot);
+                }
+            } else {
+                for _ in 0..k1 {
+                    let Some(slot) = self.free_gdn_slots.pop_front() else {
+                        for s in out_state_slots {
+                            self.free_gdn_slots.push_back(s);
+                        }
+                        return None;
+                    };
+                    out_state_slots.push(slot);
+                }
             }
 
             let seq = &self.running[idx];
@@ -923,9 +932,11 @@ impl ContinuousScheduler {
                 .iter()
                 .position(|s| s.req.id == scheduled.seq_ids[i])
             else {
-                for &slot in cand_slice {
-                    self.free_gdn_slots.push_back(slot);
-                    stats.freed_gdn_slots = true;
+                if !self.in_place_mtp_state_slots {
+                    for &slot in cand_slice {
+                        self.free_gdn_slots.push_back(slot);
+                        stats.freed_gdn_slots = true;
+                    }
                 }
                 continue;
             };
@@ -949,7 +960,9 @@ impl ContinuousScheduler {
                         .observe_itl_ms(now.saturating_duration_since(prev).as_secs_f64() * 1000.0);
                 }
                 seq.last_token_at = Some(now);
-                seq.gdn_slot = cand_slice[j];
+                if !self.in_place_mtp_state_slots {
+                    seq.gdn_slot = cand_slice[j];
+                }
 
                 let old_kv_len = seq.kv_len;
                 let seq_id = seq.req.id;
@@ -1008,21 +1021,23 @@ impl ContinuousScheduler {
             };
             let _ = seq_id;
 
-            self.free_gdn_slots.push_back(scheduled.old_gdn_slots[i]);
-            stats.freed_gdn_slots = true;
-            let held_src = self.record_mtp_decode_frontier(
-                seq_idx,
-                old_kv_len,
-                new_kv_len,
-                cand_slice,
-                j,
-                finished,
-                scheduled.all_pure_greedy,
-            );
-            for (t, &slot) in cand_slice.iter().enumerate() {
-                if t != j && Some(slot) != held_src {
-                    self.free_gdn_slots.push_back(slot);
-                    stats.freed_gdn_slots = true;
+            if !self.in_place_mtp_state_slots {
+                self.free_gdn_slots.push_back(scheduled.old_gdn_slots[i]);
+                stats.freed_gdn_slots = true;
+                let held_src = self.record_mtp_decode_frontier(
+                    seq_idx,
+                    old_kv_len,
+                    new_kv_len,
+                    cand_slice,
+                    j,
+                    finished,
+                    scheduled.all_pure_greedy,
+                );
+                for (t, &slot) in cand_slice.iter().enumerate() {
+                    if t != j && Some(slot) != held_src {
+                        self.free_gdn_slots.push_back(slot);
+                        stats.freed_gdn_slots = true;
+                    }
                 }
             }
         }
@@ -1130,9 +1145,11 @@ impl ContinuousScheduler {
                 .iter()
                 .position(|s| s.req.id == scheduled.seq_ids[i])
             else {
-                for &slot in cand_slice {
-                    self.free_gdn_slots.push_back(slot);
-                    stats.freed_gdn_slots = true;
+                if !self.in_place_mtp_state_slots {
+                    for &slot in cand_slice {
+                        self.free_gdn_slots.push_back(slot);
+                        stats.freed_gdn_slots = true;
+                    }
                 }
                 continue;
             };
@@ -1156,7 +1173,9 @@ impl ContinuousScheduler {
                         .observe_itl_ms(now.saturating_duration_since(prev).as_secs_f64() * 1000.0);
                 }
                 seq.last_token_at = Some(now);
-                seq.gdn_slot = cand_slice[j];
+                if !self.in_place_mtp_state_slots {
+                    seq.gdn_slot = cand_slice[j];
+                }
 
                 let old_kv_len = seq.kv_len;
                 let seq_id = seq.req.id;
@@ -1215,21 +1234,23 @@ impl ContinuousScheduler {
                 (old_kv_len, seq.kv_len, finished)
             };
 
-            self.free_gdn_slots.push_back(scheduled.old_gdn_slots[i]);
-            stats.freed_gdn_slots = true;
-            let held_src = self.record_mtp_decode_frontier(
-                seq_idx,
-                old_kv_len,
-                new_kv_len,
-                cand_slice,
-                j,
-                finished,
-                scheduled.all_pure_greedy,
-            );
-            for (t, &slot) in cand_slice.iter().enumerate() {
-                if t != j && Some(slot) != held_src {
-                    self.free_gdn_slots.push_back(slot);
-                    stats.freed_gdn_slots = true;
+            if !self.in_place_mtp_state_slots {
+                self.free_gdn_slots.push_back(scheduled.old_gdn_slots[i]);
+                stats.freed_gdn_slots = true;
+                let held_src = self.record_mtp_decode_frontier(
+                    seq_idx,
+                    old_kv_len,
+                    new_kv_len,
+                    cand_slice,
+                    j,
+                    finished,
+                    scheduled.all_pure_greedy,
+                );
+                for (t, &slot) in cand_slice.iter().enumerate() {
+                    if t != j && Some(slot) != held_src {
+                        self.free_gdn_slots.push_back(slot);
+                        stats.freed_gdn_slots = true;
+                    }
                 }
             }
         }

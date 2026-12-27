@@ -11,6 +11,9 @@
 
 #include <pthread.h>
 #include <sched.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -579,6 +582,16 @@ struct OnecatMoeExl3CpuPoolImpl {
     if (static_cast<int>(db_c_to_grp_.size()) < d.num_cold) {
       db_c_to_grp_.assign(static_cast<size_t>(d.num_cold), -1);
     }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    const size_t total_bytes =
+        static_cast<size_t>(d.num_cold) * static_cast<size_t>(d.slab_bytes);
+    if (d.cold_packed != nullptr && total_bytes >= (2u << 20)) {
+      const uintptr_t addr = reinterpret_cast<uintptr_t>(d.cold_packed);
+      const uintptr_t aligned = addr & ~static_cast<uintptr_t>(4095u);
+      const size_t len = total_bytes + static_cast<size_t>(addr - aligned);
+      (void)madvise(reinterpret_cast<void*>(aligned), len, MADV_HUGEPAGE);
+    }
+#endif
   }
 
   void attach_doorbell(onecat::exl3::Exl3RankMailbox* mbx, int64_t spin_us) {

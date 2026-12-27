@@ -12,18 +12,18 @@ use onecat_ops::moe_exl3::{
     Exl3LayerGeometry, Exl3SlabTransferArgs,
 };
 use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, HostMutPtr, HostPtr, OnecatStream, PinnedBuf, Session,
-    device_query,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, Event, HostMutPtr, HostPtr, OnecatStream, PinnedBuf,
+    Session, Stream, device_query,
 };
 use onecat_weights::{Exl3SlabLayout, compute_exl3_global_tier_plan, h128_tp_bounds};
 use tracing::{info, warn};
 
 use super::types::DSV41_SWIGLU_LIMIT;
 
-pub(super) const EXL3_LRU_SLOTS: usize = 9;
-pub(super) const EXL3_OVF_SLOTS: usize = 32;
-pub(super) const EXL3_H2D_RING_SLOTS: usize = 4;
-pub(super) const EXL3_DOORBELL_DEFAULT_MAX_TOKENS: i32 = 6;
+pub(super) const EXL3_LRU_SLOTS: usize = 3;
+pub(super) const EXL3_OVF_SLOTS: usize = 8;
+pub(super) const EXL3_H2D_RING_SLOTS: usize = 8;
+pub(super) const EXL3_DOORBELL_DEFAULT_MAX_TOKENS: i32 = 8;
 pub(super) const EXL3_DUAL_LANE_MAX_TOKENS: i32 = 24;
 pub(super) const EXL3_PREFILL_CHUNK_ROWS: usize = 512;
 pub(super) const EXL3_YOCO_TAIL_ROWS: usize = 512;
@@ -48,13 +48,24 @@ pub(super) fn resolve_zen4_cpu_pinning(
     let (n_th, cpu_ids) = if let Some(th) = env_th {
         (th.max(1), Vec::new())
     } else if tp_size == 4 && n_cpus >= 16 {
-        let map: [[i32; 4]; 4] = [[0, 1, 8, 9], [2, 3, 10, 11], [4, 5, 12, 13], [6, 7, 14, 15]];
-        let ids = if pin_enabled {
-            map[rank % 4].to_vec()
+        // Asymmetric `asym_4422_pin` matching TP4 `inter_local=[640, 640, 512, 512]`:
+        // Ranks 0-1 carry 2.2x more cold compute (640 inter + 16% cold vs 512 inter + 9% cold)
+        // so they receive 2 physical cores + 2 SMT siblings each (`[0,1,8,9]`, `[2,3,10,11]`),
+        // while Ranks 2-3 receive 2 dedicated physical cores (`[4,5]`, `[6,7]`), leaving
+        // siblings `[12,13,14,15]` free for RankWorkers, Tokio HTTP, and MFlashKV NVMe I/O.
+        let r = rank % 4;
+        let ids: Vec<i32> = if pin_enabled {
+            match r {
+                0 => vec![0, 1, 8, 9],
+                1 => vec![2, 3, 10, 11],
+                2 => vec![4, 5],
+                _ => vec![6, 7],
+            }
         } else {
             Vec::new()
         };
-        (4, ids)
+        let nth = if r < 2 { 4 } else { 2 };
+        (nth, ids)
     } else if tp_size > 1 {
         let per = (n_cpus / tp_size).max(1);
         let ids = if pin_enabled {
@@ -80,10 +91,8 @@ pub(super) fn resolve_zen4_cpu_pinning(
         .and_then(|s| s.trim().parse::<usize>().ok());
     let decode_th = if let Some(d) = env_dec {
         d.clamp(1, n_th)
-    } else if tp_size == 4 && n_cpus >= 16 && matches!(rank, 2 | 3) {
-        // Ranks 2-3 have inter_local=512: cap decode to 2 physical cores to cut SMT spin cost.
-        2.min(n_th)
     } else {
+        // All assigned threads spin in the primary pool (zero per-layer futex wakeups).
         n_th
     };
     (n_th, decode_th, cpu_ids)
@@ -238,6 +247,11 @@ pub(super) struct Exl3TieredBank {
     pub(super) ovf_gpu: Option<Exl3GpuSlotBank>,
     pub(super) d_gpu_bounce: DeviceBuffer,
     pub(super) h_pin_bounce: PinnedBuf<u8>,
+    pub(super) h2d_stream: Stream,
+    pub(super) ev_h2d_ring: Vec<Event>,
+    pub(super) ev_ovf_done: Vec<Event>,
+    pub(super) ev_prefill_start: Event,
+    pub(super) ev_x_d2h: Event,
     pub(super) doorbell_max_tokens: i32,
     pub(super) doorbell_armed: bool,
     pub(super) last_seen_round: u32,
@@ -297,7 +311,7 @@ impl Exl3TieredBank {
         extra_vram_reserve_bytes: usize,
         stream: OnecatStream,
     ) -> Result<Self> {
-        let store = super::exl3_prefill::shared_exl3_store(model_dir)?;
+        let store = super::exl3_loader::shared_exl3_store(model_dir)?;
         let bounds = h128_tp_bounds(moe_inter_full, tp_size)?;
         let (i0, i1) = bounds[rank];
         let inter_local = i1 - i0;
@@ -328,13 +342,22 @@ impl Exl3TieredBank {
         let max_k2 = layer_k2.iter().copied().max().unwrap_or(6);
         let max_layout = Exl3SlabLayout::compute(max_k2, num_suh_projs, hidden_size, inter_local)?;
 
-        // Query free VRAM and reserve budget for INT8+DCP KV cache + prefix rings + LRU + overflow.
         let dev_info = device_query(sess.device_id())?;
         let kv_reserve_gb: f64 = std::env::var("ONECAT_EXL3_KV_RESERVE_GB")
             .ok()
             .and_then(|s| s.trim().parse::<f64>().ok())
-            .unwrap_or(1.8);
-        let lru_ovf_bytes = (n_local * EXL3_LRU_SLOTS + EXL3_OVF_SLOTS) * max_layout.payload_bytes
+            .unwrap_or(if inter_local > 512 { 0.33 } else { 0.35 });
+        let exact_lru: usize = layer_k2
+            .iter()
+            .map(|&k2| {
+                Exl3SlabLayout::compute(k2, num_suh_projs, hidden_size, inter_local)
+                    .map_or(max_layout.payload_bytes, |l| l.payload_bytes)
+                    * EXL3_LRU_SLOTS
+            })
+            .sum();
+        let lru_ovf_bytes = exact_lru
+            + EXL3_OVF_SLOTS * max_layout.payload_bytes
+            + EXL3_H2D_RING_SLOTS * max_layout.slab_bytes
             + 64 * 1024 * 1024;
         let auto_vram_budget = (dev_info.free_vram_bytes as usize)
             .saturating_sub((kv_reserve_gb * 1_073_741_824.0) as usize)
@@ -346,15 +369,18 @@ impl Exl3TieredBank {
             .map_or(auto_vram_budget, |gb| {
                 ((gb.max(0.5) * 1_073_741_824.0) as usize).min(auto_vram_budget)
             });
-        // Default 0 GiB pinned cold slabs: THP-backed Vec<u8> is faster for Zen 4 AVX-512,
-        // keeps host RAM free for OS page cache during load, and tears down in <10 ms.
+        // Default 0 GiB pinned cold slabs (zero GPU page-table VRAM tax on V100);
+        // opt-in `ONECAT_EXL3_PIN_PREFAULT=1` enables THP `cudaHostRegister` slabs.
+        let pin_prefault = std::env::var("ONECAT_EXL3_PIN_PREFAULT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"));
         let pin_budget_gb: f64 = std::env::var("ONECAT_EXL3_PIN_GB")
             .ok()
             .and_then(|s| s.trim().parse::<f64>().ok())
-            .unwrap_or(0.0);
+            .unwrap_or(if pin_prefault { 24.0 } else { 0.0 });
         let pin_budget_bytes = (pin_budget_gb.max(0.0) * 1_073_741_824.0) as usize;
 
-        let freq_path = super::exl3_prefill::resolve_exl3_freq_path(model_dir);
+        let freq_path = super::exl3_loader::resolve_exl3_freq_path(model_dir);
 
         let plan = compute_exl3_global_tier_plan(
             freq_path.as_deref(),
@@ -379,6 +405,15 @@ impl Exl3TieredBank {
         let max_slab_bytes = max_layout.slab_bytes;
         let d_gpu_bounce = sess.alloc_buffer(EXL3_H2D_RING_SLOTS * max_slab_bytes)?;
         let mut h_pin_bounce = PinnedBuf::<u8>::zeroed(EXL3_H2D_RING_SLOTS * max_slab_bytes)?;
+        let h2d_stream = Stream::new(sess, false)?;
+        let mut ev_h2d_ring = Vec::with_capacity(EXL3_H2D_RING_SLOTS);
+        let mut ev_ovf_done = Vec::with_capacity(EXL3_H2D_RING_SLOTS);
+        for _ in 0..EXL3_H2D_RING_SLOTS {
+            ev_h2d_ring.push(Event::new(sess, false)?);
+            ev_ovf_done.push(Event::new(sess, false)?);
+        }
+        let ev_prefill_start = Event::new(sess, false)?;
+        let ev_x_d2h = Event::new(sess, false)?;
         let mut layers = Vec::with_capacity(n_local);
         let mut rem_pin_bytes = pin_budget_bytes;
         let mut scratch = Vec::with_capacity(4 * 1024 * 1024);
@@ -401,7 +436,12 @@ impl Exl3TieredBank {
             let mut slot_map_host = vec![-1i32; num_experts];
             let cold_total_bytes = n_cold * layout.slab_bytes;
             let mut cold_slabs = if cold_total_bytes > 0 && cold_total_bytes <= rem_pin_bytes {
-                match PinnedBuf::<u8>::zeroed(cold_total_bytes) {
+                let alloc = if pin_prefault {
+                    PinnedBuf::<u8>::prefaulted(sess.device_id(), cold_total_bytes)
+                } else {
+                    PinnedBuf::<u8>::zeroed(cold_total_bytes)
+                };
+                match alloc {
                     Ok(buf) => {
                         rem_pin_bytes = rem_pin_bytes.saturating_sub(cold_total_bytes);
                         Exl3HostSlabs::Pinned(buf)
@@ -412,7 +452,7 @@ impl Exl3TieredBank {
                 Exl3HostSlabs::Pageable(vec![0u8; cold_total_bytes])
             };
 
-            super::exl3_prefill::load_exl3_layer_slabs(
+            super::exl3_loader::load_exl3_layer_slabs(
                 &store,
                 lid,
                 i0,
@@ -552,6 +592,11 @@ impl Exl3TieredBank {
             ovf_gpu,
             d_gpu_bounce,
             h_pin_bounce,
+            h2d_stream,
+            ev_h2d_ring,
+            ev_ovf_done,
+            ev_prefill_start,
+            ev_x_d2h,
             doorbell_max_tokens: std::env::var("ONECAT_EXL3_DOORBELL_MAX_TOKENS")
                 .ok()
                 .and_then(|s| s.trim().parse::<i32>().ok())
@@ -649,6 +694,10 @@ impl Exl3TieredBank {
         layer
             .d_slot_map
             .copy_from_host_slice(&layer.slot_map_host, stream)?;
+        // Synchronize before returning so the shared `h_pin_bounce` / `d_gpu_bounce` staging
+        // buffers and pageable `slot_map_host` are never overwritten by a subsequent promotion
+        // while DMA is still in flight.
+        ops_mem::stream_sync(stream)?;
         Ok(Some(gpu_slot as i32))
     }
 
@@ -721,7 +770,8 @@ impl Exl3TieredBank {
                 promotions.push((li, eid, cidx));
             }
         }
-        for (li, eid, cidx) in promotions {
+        // Cap promotions per step to avoid bursty H2D stalls across all 40 layers at once.
+        for (li, eid, cidx) in promotions.into_iter().take(4) {
             let _ = self.promote_cold_into_lru(li, eid, cidx, stream)?;
             self.layers[li].last_swap_round = self.strata_round;
         }
@@ -734,16 +784,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zen4_tp4_pinning_assigns_disjoint_cores_and_asymmetric_decode_threads() {
+    fn zen4_tp4_pinning_assigns_disjoint_cores_and_physical_decode_threads() {
         let mut all = Vec::new();
         for r in 0..4 {
             let (nth, dth, ids) = resolve_zen4_cpu_pinning(r, 4, 16);
-            assert_eq!(nth, 4);
-            assert_eq!(dth, if r < 2 { 4 } else { 2 });
-            assert_eq!(ids.len(), 4);
+            let expected = if r < 2 { 4 } else { 2 };
+            assert_eq!(nth, expected);
+            assert_eq!(dth, expected);
+            assert_eq!(ids.len(), expected);
             all.extend(ids);
         }
         all.sort_unstable();
-        assert_eq!(all, (0..16).collect::<Vec<i32>>());
+        assert_eq!(all, vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     }
 }

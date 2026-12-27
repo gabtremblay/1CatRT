@@ -1042,7 +1042,7 @@ inline OnecatStatus launch_mla_idx_rope_qw_dcp_ag_impl(
     return ONECAT_ERR_INVALID_ARG;
   }
   if (comm->world_size != 4 || comm->p2p_group == nullptr ||
-      !comm->has_nvlink_p2p || num_tokens > 64 ||
+      !(comm->has_nvlink_p2p || comm->p2p_group->all_p2p) || num_tokens > 64 ||
       (((reinterpret_cast<uintptr_t>(q_in_fp16) |
          reinterpret_cast<uintptr_t>(x_hidden_fp16) |
          reinterpret_cast<uintptr_t>(weights_proj_fp16) |
@@ -1108,7 +1108,7 @@ inline OnecatStatus launch_mla_dcp_ll_all_gather_u64_impl(
   }
   const int32_t n_u4 = count_u64 >> 1;
   if (comm->world_size != 4 || comm->p2p_group == nullptr ||
-      !comm->has_nvlink_p2p ||
+      !(comm->has_nvlink_p2p || comm->p2p_group->all_p2p) ||
       static_cast<size_t>(n_u4) > onecat::comm::kLlArMaxPayloadU4 ||
       (((reinterpret_cast<uintptr_t>(src_u64) |
          reinterpret_cast<uintptr_t>(dst_u64)) &
@@ -1175,7 +1175,8 @@ inline OnecatStatus launch_mla_ring_prep_dcp_ag_fp16_impl(
   }
   const int32_t max_m = (desc->num_q_heads == 16) ? 32 : 64;
   if (comm->world_size != 4 || comm->p2p_group == nullptr ||
-      !comm->has_nvlink_p2p || desc->num_tokens > max_m ||
+      !(comm->has_nvlink_p2p || comm->p2p_group->all_p2p) ||
+      desc->num_tokens > max_m ||
       ((reinterpret_cast<uintptr_t>(desc->q_inout) & 15u) != 0u) ||
       ((reinterpret_cast<uintptr_t>(q_ag_out_fp16) & 15u) != 0u) ||
       ((reinterpret_cast<uintptr_t>(desc->kv_raw_fp16) & 15u) != 0u)) {

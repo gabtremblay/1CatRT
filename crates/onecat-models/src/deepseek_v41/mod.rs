@@ -24,6 +24,7 @@ mod engram_io;
 mod engram_mflashkv;
 mod engram_peer;
 mod exl3_bank;
+mod exl3_loader;
 mod exl3_moe;
 mod exl3_prefill;
 mod forward;

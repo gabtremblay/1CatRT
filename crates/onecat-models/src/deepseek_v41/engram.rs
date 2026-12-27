@@ -129,9 +129,27 @@ impl DeepseekV41Rank {
         async_bg: bool,
         stream: OnecatStream,
     ) -> Result<()> {
-        // Iterate in reverse so remote L14 (channel 1) dispatches its background RPC
-        // before local L01 (channel 0) executes its inline RAM gather copy.
-        for channel in self.engram_channels.iter().rev() {
+        // When both channels are needed synchronously (e.g. CUDA Graph replay), kick off all
+        // channel fetches asynchronously first so L14 and L01 overlap on NVMe/CPU threads, then
+        // wait and upload both in pass 2.
+        let overlap_sync = !async_bg && self.engram_channels.len() > 1;
+        let fetch_async = async_bg || overlap_sync;
+        // When channel 0 is 100% local RAM (PP2: L01 RAM + L14 remote IB), iterate in reverse so
+        // remote L14 starts its RPC before L01 runs its inline RAM copy. Otherwise (raw NVMe /
+        // MFlashKV), iterate forward (L01 before L14) so L01 acquires the NVMe queue first and
+        // overlaps Layer 0 while L14 hides behind Layers 1..13.
+        let ch0_local = self
+            .engram_channels
+            .first()
+            .is_some_and(|c| c.host.is_100pct_local());
+        let n_ch = self.engram_channels.len();
+        for step_idx in 0..n_ch {
+            let idx = if ch0_local {
+                n_ch - 1 - step_idx
+            } else {
+                step_idx
+            };
+            let channel = &self.engram_channels[idx];
             // Reclaim finished pinned DMA buffers before acquiring the next step's pinned slot.
             channel.dma_ring.drain_ready()?;
             let ticket = channel.host.start_fetch_for_step(
@@ -139,18 +157,21 @@ impl DeepseekV41Rank {
                 self.tp_size,
                 input,
                 padded_tokens,
-                async_bg,
+                fetch_async,
             )?;
             let mut pending = channel
                 .pending
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Engram transfer mutex poisoned"))?;
-            if async_bg {
+            if fetch_async {
                 *pending = Some(ticket);
             } else {
                 wait_engram_ticket_and_upload(&ticket, &channel.raw, &channel.dma_ring, stream)?;
                 *pending = None;
             }
+        }
+        if overlap_sync {
+            self.finish_engram_upload(stream)?;
         }
         Ok(())
     }

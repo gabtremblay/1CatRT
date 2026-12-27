@@ -28,7 +28,9 @@ use onecat_ops::{
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
-use super::exl3_bank::{EXL3_DOORBELL_TIMEOUT_MS, EXL3_DUAL_LANE_MAX_TOKENS, EXL3_YOCO_TAIL_ROWS};
+use super::exl3_bank::{
+    EXL3_DOORBELL_TIMEOUT_MS, EXL3_DUAL_LANE_MAX_TOKENS, EXL3_H2D_RING_SLOTS, EXL3_YOCO_TAIL_ROWS,
+};
 use super::moe::MoeDeferMode;
 use super::types::{
     DSV41_ROUTED_SCALING_FACTOR, DSV41_SWIGLU_LIMIT, MoeWeights, is_qpn8_direct,
@@ -432,7 +434,13 @@ impl DeepseekV41Rank {
             .ok_or_else(|| anyhow::anyhow!("EXL3 bank not initialized"))?;
         let layer = &bank.layers[local_layer];
         let lid = layer.global_layer_id as i32;
-        let split_k = if num_tokens <= 2 { 4 } else { 2 };
+        let split_k = if num_tokens == 1 {
+            8
+        } else if num_tokens <= 6 {
+            4
+        } else {
+            2
+        };
 
         let begin_desc = Exl3DoorbellBeginArgs {
             x_fp16: x_in_ptr,
@@ -503,9 +511,7 @@ impl DeepseekV41Rank {
         let mut hot_slots = Vec::with_capacity(n_routes_total);
         let mut hot_toks = Vec::with_capacity(n_routes_total);
         let mut hot_ws = Vec::with_capacity(n_routes_total);
-        let mut cold_toks = Vec::new();
-        let mut cold_cidxs = Vec::new();
-        let mut cold_ws = Vec::new();
+        let mut cold_by_cidx: HashMap<usize, Vec<(i32, f32)>> = HashMap::new();
 
         {
             let ids = &bank.h_topk_ids.as_slice()[..n_routes_total];
@@ -530,26 +536,69 @@ impl DeepseekV41Rank {
                         hot_toks.push(t as i64);
                         hot_ws.push(ws[idx]);
                     } else {
-                        cold_toks.push(t as i32);
-                        cold_cidxs.push(-(s + 1));
-                        cold_ws.push(ws[idx]);
+                        cold_by_cidx
+                            .entry((-(s + 1)) as usize)
+                            .or_default()
+                            .push((t as i32, ws[idx]));
                     }
                 }
             }
         }
 
-        // Launch async AVX-512 cold-expert lane BEFORE GPU hot lane for 100% overlap!
-        let has_cold = !cold_toks.is_empty();
-        if has_cold {
+        // True 50/50 Dual-Lane Cold Split (4 <= n <= 24):
+        // Heaviest-m cold experts stream via async PCIe DMA into `ovf_gpu` on `h2d_stream`
+        // (using negative slot IDs `-(ovf_idx + 1)`), while lighter-m cold experts run on
+        // Zen 4 AVX-512 BF16 — 3-way overlap of GPU hot, PCIe H2D, and CPU AVX-512!
+        let mut cold_groups: Vec<(usize, Vec<(i32, f32)>)> = cold_by_cidx.into_iter().collect();
+        cold_groups.sort_unstable_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+        let can_gpu_cold_lane = bank.ovf_gpu.is_some();
+        let heavy_cold = cold_groups.iter().filter(|(_, r)| r.len() >= 4).count();
+        let gpu_cold_cap = if can_gpu_cold_lane && heavy_cold > 0 {
+            heavy_cold
+                .min(cold_groups.len().div_ceil(2))
+                .min(EXL3_H2D_RING_SLOTS)
+        } else {
+            0
+        };
+
+        let mut gpu_cold_cidxs: Vec<usize> = Vec::with_capacity(gpu_cold_cap);
+        let mut gpu_cold_slots: Vec<i32> = Vec::new();
+        let mut gpu_cold_toks: Vec<i64> = Vec::new();
+        let mut gpu_cold_ws: Vec<f32> = Vec::new();
+        let mut cpu_cold_toks: Vec<i32> = Vec::new();
+        let mut cpu_cold_cidxs: Vec<i32> = Vec::new();
+        let mut cpu_cold_ws: Vec<f32> = Vec::new();
+
+        for (gi, (cidx, routes)) in cold_groups.into_iter().enumerate() {
+            if gi < gpu_cold_cap {
+                let ovf_slot_id = -((gi as i32) + 1);
+                gpu_cold_cidxs.push(cidx);
+                for (t, w) in routes {
+                    gpu_cold_slots.push(ovf_slot_id);
+                    gpu_cold_toks.push(t as i64);
+                    gpu_cold_ws.push(w);
+                }
+            } else {
+                for (t, w) in routes {
+                    cpu_cold_toks.push(t);
+                    cpu_cold_cidxs.push(cidx as i32);
+                    cpu_cold_ws.push(w);
+                }
+            }
+        }
+
+        // 1. Launch async AVX-512 CPU cold lane FIRST so Zen 4 threads start immediately.
+        let has_cpu_cold = !cpu_cold_toks.is_empty();
+        if has_cpu_cold {
             let layer = &bank.layers[local_layer];
             let job = Exl3CpuJobArgs {
                 out_fp32: HostMutPtr::from_mut_slice(
                     &mut bank.h_cpu_out_fp32.as_mut_slice()[..n * h],
                 ),
                 x_fp16: HostPtr::from_slice(&bank.h_x_fp16.as_slice()[..n * h]),
-                route_tok_idx: &cold_toks,
-                route_cold_idx: &cold_cidxs,
-                route_weights: &cold_ws,
+                route_tok_idx: &cpu_cold_toks,
+                route_cold_idx: &cpu_cold_cidxs,
+                route_weights: &cpu_cold_ws,
                 cold_packed: HostPtr::from_slice(layer.cold_slabs.as_slice()),
                 slab_bytes: layer.layout.slab_bytes,
                 num_tokens,
@@ -561,76 +610,50 @@ impl DeepseekV41Rank {
             bank.cpu_pool.submit(&job)?;
         }
 
-        // Zero output and run GPU hot/LRU lane concurrently while CPU computes cold experts.
+        // 2. Zero output and launch GPU hot/LRU lane immediately on `stream`!
         ops_mem::memset_async(out_fp32_ptr, 0, n * h * 4, stream)?;
+        let mut hot_nt = 0usize;
         if !hot_slots.is_empty() {
-            let (tile_slot, tile_m, tile_routes, max_m) = build_decode_tiles(&hot_slots);
-            let num_routes = hot_slots.len();
-            let num_tiles = tile_slot.len();
-            bank.h_route_slots.as_mut_slice()[..num_routes].copy_from_slice(&hot_slots);
-            bank.h_route_tokens.as_mut_slice()[..num_routes].copy_from_slice(&hot_toks);
-            bank.h_route_weights.as_mut_slice()[..num_routes].copy_from_slice(&hot_ws);
-            bank.h_tile_slot.as_mut_slice()[..num_tiles].copy_from_slice(&tile_slot);
-            bank.h_tile_m.as_mut_slice()[..num_tiles].copy_from_slice(&tile_m);
-            bank.h_tile_routes.as_mut_slice()[..tile_routes.len()].copy_from_slice(&tile_routes);
-            ops_mem::memcpy_h2d_slice_async(
-                DeviceMutPtr::from_buf(&bank.d_route_slots),
-                &bank.h_route_slots.as_slice()[..num_routes],
-                stream,
-            )?;
-            ops_mem::memcpy_h2d_slice_async(
-                DeviceMutPtr::from_buf(&bank.d_route_tokens),
-                &bank.h_route_tokens.as_slice()[..num_routes],
-                stream,
-            )?;
-            ops_mem::memcpy_h2d_slice_async(
-                DeviceMutPtr::from_buf(&bank.d_route_weights),
-                &bank.h_route_weights.as_slice()[..num_routes],
-                stream,
-            )?;
-            ops_mem::memcpy_h2d_slice_async(
-                DeviceMutPtr::from_buf(&bank.d_tile_slot),
-                &bank.h_tile_slot.as_slice()[..num_tiles],
-                stream,
-            )?;
-            ops_mem::memcpy_h2d_slice_async(
-                DeviceMutPtr::from_buf(&bank.d_tile_m),
-                &bank.h_tile_m.as_slice()[..num_tiles],
-                stream,
-            )?;
-            ops_mem::memcpy_h2d_slice_async(
-                DeviceMutPtr::from_buf(&bank.d_tile_routes),
-                &bank.h_tile_routes.as_slice()[..tile_routes.len()],
-                stream,
-            )?;
-
-            let layer = &bank.layers[local_layer];
             let split_k = if num_tokens <= 8 { 2 } else { 1 };
-            let gdesc = Exl3DecodeGroupedArgs {
-                out_fp32: out_fp32_ptr,
-                x_fp16: x_in_ptr,
-                bank: layer.gpu.ptrs(),
-                ovf_bank: bank.ovf_gpu.as_ref().map(|b| b.ptrs()),
-                route_slots: DevicePtr::from_buf(&bank.d_route_slots),
-                route_tokens: DevicePtr::from_buf(&bank.d_route_tokens),
-                route_weights: DevicePtr::from_buf(&bank.d_route_weights),
-                tile_slot: DevicePtr::from_buf(&bank.d_tile_slot),
-                tile_m: DevicePtr::from_buf(&bank.d_tile_m),
-                tile_routes: DevicePtr::from_buf(&bank.d_tile_routes),
-                ws_x_rot_fp16: DeviceMutPtr::from_buf(&bank.d_ws_x_rot),
-                ws_partial_fp32: DeviceMutPtr::from_buf(&bank.d_ws_partial),
-                ws_inter_rot_fp16: DeviceMutPtr::from_buf(&bank.d_ws_inter_rot),
-                num_routes: num_routes as i32,
-                num_tiles: num_tiles as i32,
-                max_m,
-                geom: layer.geom,
+            hot_nt = Self::launch_exl3_grouped_batch(
+                bank,
+                local_layer,
+                &hot_slots,
+                &hot_toks,
+                &hot_ws,
+                0,
+                0,
+                x_in_ptr,
+                out_fp32_ptr,
                 split_k,
-            }
-            .to_desc();
-            ops_exl3::decode_grouped_forward(&gdesc, stream)?;
+                stream,
+            )?;
         }
 
-        if has_cold {
+        // 3. Stage GPU-cold slabs on `h2d_stream` (overlaps GPU hot + CPU AVX-512),
+        //    then launch negative-slot GPU-cold grouped batch at non-overlapping offset!
+        if !gpu_cold_cidxs.is_empty() {
+            for (ovf_idx, &cidx) in gpu_cold_cidxs.iter().enumerate() {
+                Self::stage_prefill_cold_async(bank, local_layer, cidx, ovf_idx)?;
+            }
+            let last_ev = gpu_cold_cidxs.len() - 1;
+            ops_mem::stream_wait_event(stream, &bank.ev_h2d_ring[last_ev])?;
+            Self::launch_exl3_grouped_batch(
+                bank,
+                local_layer,
+                &gpu_cold_slots,
+                &gpu_cold_toks,
+                &gpu_cold_ws,
+                hot_slots.len(),
+                hot_nt,
+                x_in_ptr,
+                out_fp32_ptr,
+                0,
+                stream,
+            )?;
+        }
+
+        if has_cpu_cold {
             let _cpu_ms = bank.cpu_pool.wait()?;
             ops_mem::memcpy_h2d_slice_async(
                 DeviceMutPtr::from_buf(&bank.d_cpu_out_fp32),
@@ -645,6 +668,96 @@ impl DeepseekV41Rank {
             )?;
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn launch_exl3_grouped_batch(
+        bank: &mut super::exl3_bank::Exl3TieredBank,
+        local_layer: usize,
+        route_slots: &[i32],
+        route_toks: &[i64],
+        route_ws: &[f32],
+        r_off: usize,
+        t_off: usize,
+        x_in_ptr: DevicePtr,
+        out_fp32_ptr: DeviceMutPtr,
+        split_k_override: i32,
+        stream: OnecatStream,
+    ) -> Result<usize> {
+        let (tile_slot, tile_m, tile_routes, max_m) = build_decode_tiles(route_slots);
+        let nr = route_slots.len();
+        let nt = tile_slot.len();
+        let tr_off = t_off * 4;
+        let tr_len = tile_routes.len();
+        bank.h_route_slots.as_mut_slice()[r_off..r_off + nr].copy_from_slice(route_slots);
+        bank.h_route_tokens.as_mut_slice()[r_off..r_off + nr].copy_from_slice(route_toks);
+        bank.h_route_weights.as_mut_slice()[r_off..r_off + nr].copy_from_slice(route_ws);
+        bank.h_tile_slot.as_mut_slice()[t_off..t_off + nt].copy_from_slice(&tile_slot);
+        bank.h_tile_m.as_mut_slice()[t_off..t_off + nt].copy_from_slice(&tile_m);
+        bank.h_tile_routes.as_mut_slice()[tr_off..tr_off + tr_len].copy_from_slice(&tile_routes);
+        ops_mem::memcpy_h2d_slice_async(
+            DeviceMutPtr::from_buf_offset(&bank.d_route_slots, r_off * 4),
+            &bank.h_route_slots.as_slice()[r_off..r_off + nr],
+            stream,
+        )?;
+        ops_mem::memcpy_h2d_slice_async(
+            DeviceMutPtr::from_buf_offset(&bank.d_route_tokens, r_off * 8),
+            &bank.h_route_tokens.as_slice()[r_off..r_off + nr],
+            stream,
+        )?;
+        ops_mem::memcpy_h2d_slice_async(
+            DeviceMutPtr::from_buf_offset(&bank.d_route_weights, r_off * 4),
+            &bank.h_route_weights.as_slice()[r_off..r_off + nr],
+            stream,
+        )?;
+        ops_mem::memcpy_h2d_slice_async(
+            DeviceMutPtr::from_buf_offset(&bank.d_tile_slot, t_off * 4),
+            &bank.h_tile_slot.as_slice()[t_off..t_off + nt],
+            stream,
+        )?;
+        ops_mem::memcpy_h2d_slice_async(
+            DeviceMutPtr::from_buf_offset(&bank.d_tile_m, t_off * 4),
+            &bank.h_tile_m.as_slice()[t_off..t_off + nt],
+            stream,
+        )?;
+        ops_mem::memcpy_h2d_slice_async(
+            DeviceMutPtr::from_buf_offset(&bank.d_tile_routes, tr_off * 4),
+            &bank.h_tile_routes.as_slice()[tr_off..tr_off + tr_len],
+            stream,
+        )?;
+        let layer = &bank.layers[local_layer];
+        let split_k = if split_k_override > 0 {
+            split_k_override
+        } else if nt <= 12 {
+            4
+        } else if nt <= 24 {
+            2
+        } else {
+            1
+        };
+        let gdesc = Exl3DecodeGroupedArgs {
+            out_fp32: out_fp32_ptr,
+            x_fp16: x_in_ptr,
+            bank: layer.gpu.ptrs(),
+            ovf_bank: bank.ovf_gpu.as_ref().map(|b| b.ptrs()),
+            route_slots: DevicePtr::from_buf_offset(&bank.d_route_slots, r_off * 4),
+            route_tokens: DevicePtr::from_buf_offset(&bank.d_route_tokens, r_off * 8),
+            route_weights: DevicePtr::from_buf_offset(&bank.d_route_weights, r_off * 4),
+            tile_slot: DevicePtr::from_buf_offset(&bank.d_tile_slot, t_off * 4),
+            tile_m: DevicePtr::from_buf_offset(&bank.d_tile_m, t_off * 4),
+            tile_routes: DevicePtr::from_buf_offset(&bank.d_tile_routes, tr_off * 4),
+            ws_x_rot_fp16: DeviceMutPtr::from_buf(&bank.d_ws_x_rot),
+            ws_partial_fp32: DeviceMutPtr::from_buf(&bank.d_ws_partial),
+            ws_inter_rot_fp16: DeviceMutPtr::from_buf(&bank.d_ws_inter_rot),
+            num_routes: nr as i32,
+            num_tiles: nt as i32,
+            max_m,
+            geom: layer.geom,
+            split_k,
+        }
+        .to_desc();
+        ops_exl3::decode_grouped_forward(&gdesc, stream)?;
+        Ok(nt)
     }
 }
 

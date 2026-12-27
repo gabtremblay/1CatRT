@@ -909,7 +909,10 @@ impl ContinuousScheduler {
             vec![width]
         };
         candidates.into_iter().find(|&k| {
-            if k == 0 || self.free_gdn_slots.len() < rows.len() * (k + 1) {
+            if k == 0
+                || (!self.in_place_mtp_state_slots
+                    && self.free_gdn_slots.len() < rows.len() * (k + 1))
+            {
                 return false;
             }
             let mut available = self.kv_pool.free_blocks();

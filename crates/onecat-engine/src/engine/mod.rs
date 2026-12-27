@@ -109,8 +109,18 @@ impl OnecatEngine {
             onecat_ops::ensure_eager_cuda_module_loading();
         }
         let abi = verify_abi_version()?;
-        let hw_infos = probe_all_devices()?;
         let model_cfg = ModelConfig::from_engine_config(&config)?;
+        let blocking_sync = match std::env::var("ONECAT_CUDA_BLOCKING_SYNC").ok().as_deref() {
+            Some("0" | "false" | "off") => false,
+            Some("1" | "true" | "on") => true,
+            _ => model_cfg.quant_scheme == onecat_plan::QuantScheme::Exl3,
+        };
+        if blocking_sync && let Ok(n_dev) = onecat_ops::device_count() {
+            for dev in 0..n_dev {
+                let _ = onecat_ops::device_set_blocking_sync(dev);
+            }
+        }
+        let hw_infos = probe_all_devices()?;
         let mut plan = SM70ExecutionPlan::resolve_with_scheduler_config(
             &config,
             &hw_infos,

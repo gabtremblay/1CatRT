@@ -315,6 +315,9 @@ extern "C" OnecatStatus onecat_pinned_alloc_prefault(int32_t device_id,
     onecat::detail::set_last_error("onecat_pinned_alloc_prefault: mmap failed");
     return ONECAT_ERR_OOM;
   }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+  (void)madvise(p, mapped, MADV_HUGEPAGE);
+#endif
   touch_pages(static_cast<char*>(p), mapped, page);
   cudaError_t err;
   {

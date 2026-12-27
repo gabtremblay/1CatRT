@@ -118,6 +118,52 @@ pub trait ModelRunner: Send {
         stream: OnecatStream,
     ) -> Result<()>;
 
+    /// Optional sorted local layer indices where decode CUDA Graphs split before Engram layers
+    /// so background NVMe/remote Engram fetches overlap behind prior layers' GPU compute.
+    fn engram_split_layers(&self) -> &[usize] {
+        &[]
+    }
+
+    /// Number of local transformer layers on this rank (used with `engram_split_layers`).
+    fn local_layer_count(&self) -> usize {
+        0
+    }
+
+    /// Like `prepare_graph_replay`, but starts background Engram fetches asynchronously so
+    /// split-graph segments overlap NVMe/remote Engram reads with earlier layers' GPU compute.
+    fn prepare_graph_replay_async_engram(
+        &mut self,
+        sess: &Session,
+        input: &StepInput,
+        bucket_size: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.prepare_graph_replay(sess, input, bucket_size, stream)
+    }
+
+    /// Completes the async Engram fetch for `channel_idx` and uploads it into device memory.
+    fn finish_engram_channel_upload(
+        &self,
+        _channel_idx: usize,
+        _stream: OnecatStream,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Executes a contiguous local layer range for split-graph capture (`do_ingress`, `do_egress`).
+    fn forward_prepared_layer_range(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        dims: GraphCaptureDims,
+        _range: std::ops::Range<usize>,
+        _ingress_egress: (bool, bool),
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let _ = self.forward_prepared(sess, comm, dims, None, stream)?;
+        Ok(())
+    }
+
     /// Device pointer to FP16 logits `[bucket_size_or_num_seqs, local_or_full_vocab]` on rank 0 (or all ranks when sharded).
     fn logits_ptr(&self) -> *const c_void;
 
@@ -162,6 +208,12 @@ pub trait ModelRunner: Send {
 
     /// Maximum `max_kv_len` valid for captured decode CUDA Graphs.
     fn graph_max_kv_len(&self) -> i32;
+
+    /// Optional upper bound on decode CUDA Graph batch size (e.g. EXL3 GPU-Doorbell crossover).
+    /// Larger decode buckets execute eagerly without failing graph capture.
+    fn max_decode_graph_batch(&self) -> Option<usize> {
+        None
+    }
 
     /// Number of usable KV blocks available to the scheduler (excluding the reserved dummy block).
     fn usable_kv_blocks(&self) -> usize;
@@ -657,6 +709,7 @@ pub fn start_rank_sidecar_prefetch(
 /// Instantiates the right rank model runner for the resolved `SM70ExecutionPlan`.
 pub fn build_model_runner(
     sess: &Session,
+    comm: Option<&Comm>,
     arena: WeightArena,
     model_cfg: &ModelConfig,
     plan: &SM70ExecutionPlan,
@@ -681,7 +734,7 @@ pub fn build_model_runner(
             Ok(Box::new(runner))
         }
         ModelFamily::DeepseekV41 => {
-            let runner = DeepseekV41Rank::new(sess, arena, model_cfg, plan, rank)?;
+            let runner = DeepseekV41Rank::new(sess, comm, arena, model_cfg, plan, rank)?;
             Ok(Box::new(runner))
         }
         ModelFamily::GlmLoop => {

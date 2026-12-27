@@ -52,6 +52,9 @@ pub struct ModelCapabilities {
     pub supports_l2_hicache: bool,
     /// Whether the family supports decoupled L2 CPU pinned prefix-state offload (`HostStateSlab`).
     pub supports_l2_state_offload: bool,
+    /// Whether speculative MTP verify updates and rolls back each sequence's state slot in-place
+    /// instead of requiring `k + 1` free scratch slots per sequence in `free_gdn_slots`.
+    pub uses_in_place_mtp_state_slots: bool,
 }
 
 impl ModelFamily {
@@ -72,6 +75,7 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
+                uses_in_place_mtp_state_slots: false,
             },
             Self::Gemma4 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -86,6 +90,7 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: false,
+                uses_in_place_mtp_state_slots: false,
             },
             Self::Qwen4Moe => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -100,6 +105,7 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
+                uses_in_place_mtp_state_slots: false,
             },
             Self::DeepseekV41 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -115,6 +121,7 @@ impl ModelFamily {
                 fixed_kv_codec: Some(KvCodecKind::Int8PerTokenHead),
                 supports_l2_hicache: false,
                 supports_l2_state_offload: true,
+                uses_in_place_mtp_state_slots: true,
             },
             Self::GlmLoop => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -129,6 +136,7 @@ impl ModelFamily {
                 fixed_kv_codec: Some(KvCodecKind::Int8PerTokenHead),
                 supports_l2_hicache: false,
                 supports_l2_state_offload: true,
+                uses_in_place_mtp_state_slots: false,
             },
             Self::Inkling2 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -143,6 +151,7 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
+                uses_in_place_mtp_state_slots: false,
             },
             Self::Mistral5 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -157,6 +166,7 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
+                uses_in_place_mtp_state_slots: false,
             },
             Self::MuseGlimmer => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -173,6 +183,7 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
+                uses_in_place_mtp_state_slots: false,
             },
         }
     }

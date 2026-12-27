@@ -576,6 +576,10 @@ impl SharedEngramHost {
         Self::claim_pending_ticket(&mut guard, idx, rank, seq, full_mask)
     }
 
+    pub(super) fn is_100pct_local(&self) -> bool {
+        self.ram_pool.is_100pct_local()
+    }
+
     fn claim_pending_ticket(
         guard: &mut EngramChannelCache,
         idx: usize,

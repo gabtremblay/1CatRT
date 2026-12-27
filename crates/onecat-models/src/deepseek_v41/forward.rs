@@ -482,13 +482,14 @@ impl DeepseekV41Rank {
         }
 
         // 3. Last PP stage: exact delayed collapse_hc(hidden, pre, norm.weight) -> lm_head.
-        Ok(ForwardOutcome::Completed(self.run_final_stage_lm_head(
+        let lm_ptr = self.run_final_stage_lm_head(
             sess,
             num_tokens,
             logit_token_indices,
             final_collapsed,
             stream,
-        )?))
+        )?;
+        Ok(ForwardOutcome::Completed(lm_ptr))
     }
 
     #[inline]

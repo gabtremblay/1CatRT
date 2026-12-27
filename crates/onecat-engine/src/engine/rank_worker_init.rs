@@ -186,14 +186,15 @@ pub(super) fn capture_decode_bucket_lockstep(
     let cap_res = if !ctx.graph_abort.load(Ordering::Acquire)
         && let Ok(dims) = prep_res
     {
-        let res = (|| -> Result<()> {
-            graph_cache.begin_capture(stream)?;
-            let fwd = runner.forward_prepared(&ctx.sess, ctx.comm.as_ref(), dims, None, stream);
-            let end = graph_cache.end_capture((bucket as u64) | graph_key_bit, stream);
-            fwd?;
-            end?;
-            Ok(())
-        })();
+        let res = super::rank_worker::rank_worker_aux::capture_decode_graph_segments(
+            &ctx.sess,
+            ctx.comm.as_ref(),
+            runner,
+            graph_cache,
+            dims,
+            (bucket as u64) | graph_key_bit,
+            stream,
+        );
         if res.is_err() {
             ctx.graph_abort.store(true, Ordering::Release);
         }
@@ -414,8 +415,14 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             after_load.free_vram_bytes,
             ctx.plan.block_size,
         );
-        let mut runner =
-            build_model_runner(&ctx.sess, arena, &ctx.model_cfg, &rank_plan, ctx.rank)?;
+        let mut runner = build_model_runner(
+            &ctx.sess,
+            ctx.comm.as_ref(),
+            arena,
+            &ctx.model_cfg,
+            &rank_plan,
+            ctx.rank,
+        )?;
         // Sparse prefill uses the hot budget to split collectives. Agree on the
         // tightest rank across the existing init barrier, before warmup or capture.
         if ctx.plan.host_kv.active_sparse_enabled() {
@@ -544,8 +551,16 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
     let mut captured_buckets = Vec::new();
     let mut captured_decode_buckets = HashSet::new();
     let mut failed_decode_buckets = HashSet::new();
+    let decode_graph_cap = runner.max_decode_graph_batch().unwrap_or(usize::MAX);
+    let capped_graph_buckets: Vec<usize> = ctx
+        .plan
+        .graph_buckets
+        .iter()
+        .copied()
+        .filter(|&b| b <= decode_graph_cap)
+        .collect();
     let eager_decode = GraphBucketPolicy::priority_eager_with_lazy(max_batch)
-        .select_eager_buckets(&ctx.plan.graph_buckets);
+        .select_eager_buckets(&capped_graph_buckets);
     if ctx.plan.enable_cudagraph {
         for bucket in eager_decode {
             let ok = capture_decode_bucket_lockstep(
@@ -566,7 +581,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         }
     }
     let lazy_buckets = if ctx.plan.enable_cudagraph && !ctx.graph_abort.load(Ordering::Acquire) {
-        ctx.plan.graph_buckets.clone()
+        capped_graph_buckets
     } else {
         captured_buckets.clone()
     };
@@ -599,7 +614,13 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         };
         let widths_for = |r: &dyn ModelRunner, b: usize| {
             let ws = r.spec_capture_widths_for_bucket(b);
-            resolve_spec_capture_widths(max_k, ctx.plan.spec_dynamic, ws)
+            if ws.is_empty() {
+                Vec::new()
+            } else if !ctx.plan.spec_dynamic {
+                vec![ws[0]]
+            } else {
+                resolve_spec_capture_widths(max_k, true, ws)
+            }
         };
         for &bucket in &eager_mtp {
             let b_widths = widths_for(runner.as_ref(), bucket);
