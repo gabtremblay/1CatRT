@@ -21,6 +21,7 @@ mod dspark_load;
 mod engram;
 mod engram_host;
 mod engram_io;
+mod engram_mflashkv;
 mod engram_peer;
 mod forward;
 mod init;

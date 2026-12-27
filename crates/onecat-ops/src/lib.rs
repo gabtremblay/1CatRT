@@ -13,6 +13,7 @@ pub mod host;
 pub mod linear;
 pub mod lm_head;
 pub mod mem;
+pub mod mflashkv;
 pub mod mhc;
 pub mod mla;
 pub mod moe;

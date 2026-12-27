@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — Single-Process Multi-Thread TP1/TP2/TP4 Engine with Fixed-Bucket CUDA Graphs
 // and Full MTP k=1..4 Speculative Decoding.
 
+pub mod cold_kv_mflashkv;
 mod compiled_loop;
 mod host_kv_slab;
 mod host_state_slab;

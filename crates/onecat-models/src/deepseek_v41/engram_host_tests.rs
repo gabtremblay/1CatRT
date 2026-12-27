@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // Unit tests of the node-shared CPU Engram host (`engram_host.rs`).
 
+use std::fs::File;
+
 use super::*;
 
 struct TempFileGuard(PathBuf);
@@ -64,7 +66,7 @@ fn make_synthetic_host(tag: &str) -> (SharedEngramHost, TempFileGuard) {
             pack_dir: PathBuf::new(),
         }),
         channel: 0,
-        row_file: Some(Arc::new(file)),
+        row_backing: Some(EngramRowBacking::File(Arc::new(file))),
         row_bias: 0,
         small_path: PathBuf::new(),
         pread_pool: Arc::new(EngramPreadPool::new(2).unwrap()),

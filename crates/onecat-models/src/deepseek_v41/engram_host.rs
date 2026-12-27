@@ -3,7 +3,6 @@
 // 1Cat-vLLM 2.0.0 — Node-shared CPU Engram host (TP4 deduped async prefetch & DSpark5 history rollback).
 
 use std::collections::VecDeque;
-use std::fs::File;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
@@ -17,6 +16,9 @@ use crate::StepInput;
 
 use super::engram_io::{
     EngramPreadPool, EngramRowRamCache, engram_paths, fill_engram_rows_cached, open_engram_rows,
+};
+use super::engram_mflashkv::{
+    EngramRowBacking, find_mflashkv_manifest, open_mflashkv_engram_layer,
 };
 use super::engram_peer::EngramRamPool;
 use super::types::{
@@ -192,7 +194,7 @@ pub(super) struct SharedEngramHost {
     pad_compressed: i64,
     sources: Arc<ModelSources>,
     channel: usize,
-    row_file: Option<Arc<File>>,
+    row_backing: Option<EngramRowBacking>,
     pub(super) row_bias: i32,
     pub(super) small_path: PathBuf,
     pread_pool: Arc<EngramPreadPool>,
@@ -221,7 +223,21 @@ pub(super) fn load_shared_engram_host(
         return Ok(host);
     }
     let layer = [1, 14][channel];
-    let (hash_path, small_path, row_path) = engram_paths(sources, layer)?;
+    let mflash_manifest = find_mflashkv_manifest(sources);
+    let (hash_path, small_path, mflash_preopened, row_path_opt) =
+        if let Some(manifest_path) = mflash_manifest.as_deref() {
+            let (hp, sp, backing, bias) =
+                open_mflashkv_engram_layer(sources, manifest_path, layer, None)?;
+            (
+                hp,
+                sp,
+                Some((backing, bias, manifest_path.to_path_buf())),
+                None,
+            )
+        } else {
+            let (hp, sp, rp) = engram_paths(sources, layer)?;
+            (hp, sp, None, Some(rp))
+        };
     let hf = SafetensorsSource::open(&hash_path)?;
     let tm_bytes = hf.read_tensor_vec("model.engram_token_map")?;
     ensure!(
@@ -266,7 +282,22 @@ pub(super) fn load_shared_engram_host(
                 .context("Engram row count overflow")?,
         );
     }
-    let (row_file, row_bias) = open_engram_rows(&row_path, layer, rows as u64)?;
+    let (row_backing, row_bias, ram_pool, display_path) =
+        if let Some((backing, bias, manifest_path)) = mflash_preopened {
+            let ram_pool = Arc::new(EngramRamPool::from_env(layer, &manifest_path, 0));
+            (Some(backing), bias, ram_pool, manifest_path)
+        } else {
+            let row_path = row_path_opt
+                .ok_or_else(|| anyhow::anyhow!("missing Engram .rows path for layer {layer}"))?;
+            let (row_file, bias) = open_engram_rows(&row_path, layer, rows as u64)?;
+            let ram_pool = Arc::new(EngramRamPool::from_env(layer, &row_path, rows as u64));
+            (
+                row_file.map(EngramRowBacking::File),
+                bias,
+                ram_pool,
+                row_path,
+            )
+        };
     let slots_cap = max_slots.max(128) + 8;
     let pinned_bytes = DSV41_ENGRAM_PINNED_TOKENS * DSV41_ENGRAM_HEADS * DSV41_ENGRAM_ROW_BYTES;
     let mut pinned_slots = Vec::with_capacity(DSV41_ENGRAM_PINNED_SLOTS);
@@ -288,8 +319,7 @@ pub(super) fn load_shared_engram_host(
         next_pinned_slot: 0,
         pinned_slots,
     });
-    let ram_pool = Arc::new(EngramRamPool::from_env(layer, &row_path, rows as u64));
-    info!(layer, row_bias, rows, path = %row_path.display(), "loaded DeepSeek-V4.1 Engram");
+    info!(layer, row_bias, rows, path = %display_path.display(), "loaded DeepSeek-V4.1 Engram");
     let host = Arc::new(SharedEngramHost {
         token_map,
         primes,
@@ -298,7 +328,7 @@ pub(super) fn load_shared_engram_host(
         pad_compressed,
         sources: Arc::clone(sources),
         channel,
-        row_file,
+        row_backing,
         row_bias,
         small_path,
         cache,
@@ -490,7 +520,7 @@ impl SharedEngramHost {
             let pread_pool = Arc::clone(&self.pread_pool);
             let ram_cache = Arc::clone(&self.ram_cache);
             let ram_pool = Arc::clone(&self.ram_pool);
-            let file_c = self.row_file.clone();
+            let backing_c = self.row_backing.clone();
             let ticket_c = Arc::clone(&ticket);
 
             let run_fill = move || {
@@ -501,7 +531,7 @@ impl SharedEngramHost {
                         &pread_pool,
                         &ram_cache,
                         &ram_pool,
-                        file_c.as_ref(),
+                        backing_c.as_ref(),
                         &row_ids,
                         dst,
                     )
@@ -515,7 +545,7 @@ impl SharedEngramHost {
                         &pread_pool,
                         &ram_cache,
                         &ram_pool,
-                        file_c.as_ref(),
+                        backing_c.as_ref(),
                         &row_ids,
                         &mut raw,
                     )

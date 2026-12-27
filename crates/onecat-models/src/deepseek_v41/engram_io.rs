@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail};
 use onecat_plan::model_config::ModelSources;
 use rayon::prelude::*;
 
+use super::engram_mflashkv::EngramRowBacking;
 use super::engram_peer::EngramRamPool;
 use super::types::DSV41_ENGRAM_ROW_BYTES;
 
@@ -209,7 +210,7 @@ pub(super) fn fill_engram_rows_cached(
     pread_pool: &EngramPreadPool,
     ram_cache_mu: &Mutex<EngramRowRamCache>,
     ram_pool: &EngramRamPool,
-    file: Option<&Arc<File>>,
+    backing: Option<&EngramRowBacking>,
     row_ids: &[u64],
     dst: &mut [u8],
 ) -> Result<()> {
@@ -316,9 +317,9 @@ pub(super) fn fill_engram_rows_cached(
             },
         );
         if !peer_misses.is_empty() {
-            let local_file = file.ok_or_else(|| {
+            let local_backing = backing.ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Engram peer missed {} rows with no local .rows backing file",
+                    "Engram peer missed {} rows with no local backing store",
                     peer_misses.len()
                 )
             })?;
@@ -329,7 +330,7 @@ pub(super) fn fill_engram_rows_cached(
             disk_pos.sort_unstable_by_key(|&(_, rid)| rid);
             let sorted_ids: Vec<u64> = disk_pos.iter().map(|&(_, rid)| rid).collect();
             let mut disk_raw = vec![0u8; sorted_ids.len() * DSV41_ENGRAM_ROW_BYTES];
-            pread_pool.read_rows(local_file, &sorted_ids, &mut disk_raw)?;
+            local_backing.read_rows(pread_pool, &sorted_ids, &mut disk_raw)?;
             for (d_idx, &(p_idx, _)) in disk_pos.iter().enumerate() {
                 let src_off = d_idx * DSV41_ENGRAM_ROW_BYTES;
                 let dst_off = p_idx * DSV41_ENGRAM_ROW_BYTES;
@@ -423,16 +424,16 @@ pub(super) fn fill_engram_rows_cached(
     // 3. Tier 3: Sort remaining disk misses ascending for optimal OS/SSD read-ahead, then
     //    populate Tier 1 RAM cache ONLY with disk-read rows (reserving it for the ~6% gap!).
     if !disk_pos.is_empty() {
-        let local_file = file.ok_or_else(|| {
+        let local_backing = backing.ok_or_else(|| {
             anyhow::anyhow!(
-                "Engram peer missed {} rows with no local .rows backing file",
+                "Engram peer missed {} rows with no local backing store",
                 disk_pos.len()
             )
         })?;
         disk_pos.sort_unstable_by_key(|&(_, rid)| rid);
         let sorted_ids: Vec<u64> = disk_pos.iter().map(|&(_, rid)| rid).collect();
         let mut disk_raw = vec![0u8; sorted_ids.len() * DSV41_ENGRAM_ROW_BYTES];
-        pread_pool.read_rows(local_file, &sorted_ids, &mut disk_raw)?;
+        local_backing.read_rows(pread_pool, &sorted_ids, &mut disk_raw)?;
         let mut cache = ram_cache_mu
             .lock()
             .map_err(|_| anyhow::anyhow!("Engram RAM cache mutex poisoned"))?;

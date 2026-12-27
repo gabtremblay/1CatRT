@@ -8,6 +8,7 @@ pub mod dp_radix;
 pub mod hicache;
 mod hicache_pool;
 pub mod l3_nvme;
+pub mod l3_nvme_io;
 mod pd_reserve;
 mod prefix_policy;
 pub mod prefix_state;
@@ -26,6 +27,11 @@ pub use hicache::{
     HiCacheEvictOp, HiCacheMetrics, HiCachePrefetchOp, L2HostHiCache, PrefixL2Match,
 };
 pub use l3_nvme::{L3NvmeDemoteOp, L3NvmeKvCache, L3NvmeMetrics, L3NvmePromoteOp};
+pub use l3_nvme_io::{
+    FileL3BlockIo, L3_LBA_BYTES, L3_MIN_SAFE_RAW_NVME_BASE_LBA, L3_TAIL_GUARD_LBAS,
+    L3DualArenaLayout, L3NvmeBlockIo, L3SlabArena, L3SlabArenaStats, L3SlabEntry,
+    chained_prefix_block_hashes, payload_fingerprint_u64,
+};
 pub use pd_reserve::RemoteReserveResult;
 pub use prefix_state::{
     CheckpointTier, DetachedStateEviction, HybridCacheTierMetrics, HybridCheckpointLevel,

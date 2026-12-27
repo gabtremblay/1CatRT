@@ -5,6 +5,7 @@
 pub mod compiled;
 pub mod ffi;
 pub(crate) mod loader;
+pub mod mflashkv;
 pub mod os;
 
 use std::ffi::{CStr, CString, c_void};
