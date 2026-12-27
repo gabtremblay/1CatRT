@@ -188,7 +188,7 @@ __global__ void had128_pre_w13_doorbell_kernel(
 }
 
 template <int K2, int MAX_M>
-__global__ __launch_bounds__(256) void w13_decode_grouped_splitk_doorbell_kernel(
+__global__ __launch_bounds__(256, 2) void w13_decode_grouped_splitk_doorbell_kernel(
     float* __restrict__ partial_f32, const half* __restrict__ x_rot,
     const uint16_t* __restrict__ trellis,
     const Exl3DoorbellDesk* __restrict__ desk, int max_routes,
@@ -221,13 +221,9 @@ __global__ __launch_bounds__(256) void w13_decode_grouped_splitk_doorbell_kernel
   const int x_proj = (num_suh_projs == 1) ? 0 : proj;
 
   int r_idx[MAX_M];
-  const half2* x2_src[MAX_M];
 #pragma unroll
   for (int g = 0; g < MAX_M; ++g) {
-    const int rg = (g < m) ? desk->tile_routes[tile_idx * 4 + g] : 0;
-    r_idx[g] = rg;
-    x2_src[g] = reinterpret_cast<const half2*>(
-        x_rot + (static_cast<int64_t>(rg) * num_suh_projs + x_proj) * K_in);
+    r_idx[g] = (g < m) ? desk->tile_routes[tile_idx * 4 + g] : 0;
   }
 
   extern __shared__ uint8_t smem_raw[];
@@ -259,8 +255,11 @@ __global__ __launch_bounds__(256) void w13_decode_grouped_splitk_doorbell_kernel
     if (tid < chunk_h2) {
 #pragma unroll
       for (int g = 0; g < MAX_M; ++g) {
-        if (g >= m) break;
-        s_x2[g * TILE_H2 + tid] = x2_src[g][base_h2 + tid];
+        if (g < m) {
+          const half2* xg_src = reinterpret_cast<const half2*>(
+              x_rot + (static_cast<int64_t>(r_idx[g]) * num_suh_projs + x_proj) * K_in);
+          s_x2[g * TILE_H2 + tid] = xg_src[base_h2 + tid];
+        }
       }
     }
     __syncthreads();
@@ -282,18 +281,19 @@ __global__ __launch_bounds__(256) void w13_decode_grouped_splitk_doorbell_kernel
 
 #pragma unroll
       for (int g = 0; g < MAX_M; ++g) {
-        if (g >= m) break;
-        const half2* xg = s_x2 + g * TILE_H2 + db * 8 + d;
-        const float2 x_lo = __half22float2(xg[0]);
-        const float2 x_hi = __half22float2(xg[4]);
-        acc0[g] = fmaf(w00.x, x_lo.x, acc0[g]);
-        acc0[g] = fmaf(w00.y, x_lo.y, acc0[g]);
-        acc0[g] = fmaf(w01.x, x_hi.x, acc0[g]);
-        acc0[g] = fmaf(w01.y, x_hi.y, acc0[g]);
-        acc1[g] = fmaf(w10.x, x_lo.x, acc1[g]);
-        acc1[g] = fmaf(w10.y, x_lo.y, acc1[g]);
-        acc1[g] = fmaf(w11.x, x_hi.x, acc1[g]);
-        acc1[g] = fmaf(w11.y, x_hi.y, acc1[g]);
+        if (g < m) {
+          const half2* xg = s_x2 + g * TILE_H2 + db * 8 + d;
+          const float2 x_lo = __half22float2(xg[0]);
+          const float2 x_hi = __half22float2(xg[4]);
+          acc0[g] = fmaf(w00.x, x_lo.x, acc0[g]);
+          acc0[g] = fmaf(w00.y, x_lo.y, acc0[g]);
+          acc0[g] = fmaf(w01.x, x_hi.x, acc0[g]);
+          acc0[g] = fmaf(w01.y, x_hi.y, acc0[g]);
+          acc1[g] = fmaf(w10.x, x_lo.x, acc1[g]);
+          acc1[g] = fmaf(w10.y, x_lo.y, acc1[g]);
+          acc1[g] = fmaf(w11.x, x_hi.x, acc1[g]);
+          acc1[g] = fmaf(w11.y, x_hi.y, acc1[g]);
+        }
       }
     }
     if (bk0 + KB_TILE < bk_end) __syncthreads();
@@ -302,18 +302,19 @@ __global__ __launch_bounds__(256) void w13_decode_grouped_splitk_doorbell_kernel
   const int col = blk128 * 128 + warp_id * 16 + (lane >> 2);
 #pragma unroll
   for (int g = 0; g < MAX_M; ++g) {
-    if (g >= m) break;
-    float a0 = acc0[g];
-    float a1 = acc1[g];
-    a0 += __shfl_xor_sync(0xffffffffu, a0, 1);
-    a0 += __shfl_xor_sync(0xffffffffu, a0, 2);
-    a1 += __shfl_xor_sync(0xffffffffu, a1, 1);
-    a1 += __shfl_xor_sync(0xffffffffu, a1, 2);
-    if (d == 0) {
-      float* dst = partial_f32 +
-                   ((static_cast<int64_t>(sk) * max_routes + r_idx[g]) * 2 + proj) * N_out;
-      dst[col] = a0;
-      dst[col + 8] = a1;
+    if (g < m) {
+      float a0 = acc0[g];
+      float a1 = acc1[g];
+      a0 += __shfl_xor_sync(0xffffffffu, a0, 1);
+      a0 += __shfl_xor_sync(0xffffffffu, a0, 2);
+      a1 += __shfl_xor_sync(0xffffffffu, a1, 1);
+      a1 += __shfl_xor_sync(0xffffffffu, a1, 2);
+      if (d == 0) {
+        float* dst = partial_f32 +
+                     ((static_cast<int64_t>(sk) * max_routes + r_idx[g]) * 2 + proj) * N_out;
+        dst[col] = a0;
+        dst[col + 8] = a1;
+      }
     }
   }
 }
@@ -388,7 +389,7 @@ __global__ void swiglu_w2_in_doorbell_splitk_kernel(
 }
 
 template <int K2, int MAX_M>
-__global__ __launch_bounds__(256) void w2_decode_grouped_accum_doorbell_kernel(
+__global__ __launch_bounds__(256, 2) void w2_decode_grouped_accum_doorbell_kernel(
     float* __restrict__ out_fp32, const half* __restrict__ inter_rot,
     const uint16_t* __restrict__ trellis, const half* __restrict__ w2_svh,
     const Exl3DoorbellDesk* __restrict__ desk, int kb, int nb) {
@@ -470,18 +471,19 @@ __global__ __launch_bounds__(256) void w2_decode_grouped_accum_doorbell_kernel(
 
 #pragma unroll
     for (int g = 0; g < MAX_M; ++g) {
-      if (g >= m) break;
-      const half2* xg = s_x2 + g * k_h2 + bk * 8 + d;
-      const float2 x_lo = __half22float2(xg[0]);
-      const float2 x_hi = __half22float2(xg[4]);
-      acc0[g] = fmaf(w00.x, x_lo.x, acc0[g]);
-      acc0[g] = fmaf(w00.y, x_lo.y, acc0[g]);
-      acc0[g] = fmaf(w01.x, x_hi.x, acc0[g]);
-      acc0[g] = fmaf(w01.y, x_hi.y, acc0[g]);
-      acc1[g] = fmaf(w10.x, x_lo.x, acc1[g]);
-      acc1[g] = fmaf(w10.y, x_lo.y, acc1[g]);
-      acc1[g] = fmaf(w11.x, x_hi.x, acc1[g]);
-      acc1[g] = fmaf(w11.y, x_hi.y, acc1[g]);
+      if (g < m) {
+        const half2* xg = s_x2 + g * k_h2 + bk * 8 + d;
+        const float2 x_lo = __half22float2(xg[0]);
+        const float2 x_hi = __half22float2(xg[4]);
+        acc0[g] = fmaf(w00.x, x_lo.x, acc0[g]);
+        acc0[g] = fmaf(w00.y, x_lo.y, acc0[g]);
+        acc0[g] = fmaf(w01.x, x_hi.x, acc0[g]);
+        acc0[g] = fmaf(w01.y, x_hi.y, acc0[g]);
+        acc1[g] = fmaf(w10.x, x_lo.x, acc1[g]);
+        acc1[g] = fmaf(w10.y, x_lo.y, acc1[g]);
+        acc1[g] = fmaf(w11.x, x_hi.x, acc1[g]);
+        acc1[g] = fmaf(w11.y, x_hi.y, acc1[g]);
+      }
     }
   }
 
