@@ -317,6 +317,36 @@ impl ModelRunner for DeepseekV41Rank {
     }
 
     #[inline]
+    fn kv_host_bytes_per_block(&self) -> usize {
+        self.kv_host_bytes_per_block_impl()
+    }
+
+    #[inline]
+    fn owns_kv_block(&self, block_id: usize) -> bool {
+        self.owns_kv_block_impl(block_id)
+    }
+
+    fn evict_kv_block_to_host_async(
+        &self,
+        block_id: usize,
+        dst_host_buf: HostMutPtr,
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        self.evict_kv_block_to_host_async_impl(block_id, dst_host_buf, dma_stream, done_event)
+    }
+
+    fn prefetch_kv_block_from_host_async(
+        &self,
+        src_host_buf: HostPtr,
+        block_id: usize,
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        self.prefetch_kv_block_from_host_async_impl(src_host_buf, block_id, dma_stream, done_event)
+    }
+
+    #[inline]
     fn gdn_host_bytes_per_slot(&self) -> usize {
         self.prefix_state_host_bytes_per_slot()
     }

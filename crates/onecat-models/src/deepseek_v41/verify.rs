@@ -135,6 +135,94 @@ impl DeepseekV41Rank {
     }
 
     #[inline]
+    pub(super) fn kv_host_bytes_per_block_impl(&self) -> usize {
+        self.comp_cache_ratios
+            .iter()
+            .map(|&r| ((self.block_size / r.max(1)) as usize) * 680)
+            .sum()
+    }
+
+    #[inline]
+    pub(super) fn owns_kv_block_impl(&self, block_id: usize) -> bool {
+        let dcp = self.dcp_size.max(1);
+        block_id < self.usable_kv_blocks && (block_id % dcp) == self.dcp_rank
+    }
+
+    pub(super) fn evict_kv_block_to_host_async_impl(
+        &self,
+        block_id: usize,
+        dst_host_buf: HostMutPtr,
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        if self.comp_cache_ratios.is_empty() || !self.owns_kv_block_impl(block_id) {
+            ops_mem::event_record(done_event, dma_stream)?;
+            return Ok(0);
+        }
+        if dst_host_buf.is_null() {
+            bail!("DeepseekV41Rank::evict_kv_block_to_host_async: null dst_host_buf");
+        }
+        let phys = block_id / self.dcp_size.max(1);
+        let mut off = 0usize;
+        for (i, &ratio) in self.comp_cache_ratios.iter().enumerate() {
+            let comp_bs = (self.block_size / ratio.max(1)) as usize;
+            for (buf, bytes) in [
+                (&self.comp_kv_i8[i], comp_bs * 512),
+                (&self.comp_kv_scales[i], comp_bs * 8 * 4),
+                (&self.k_idx_i8[i], comp_bs * 128),
+                (&self.k_idx_scales[i], comp_bs * 2 * 4),
+            ] {
+                ops_mem::memcpy_d2h_host_async(
+                    dst_host_buf.byte_add(off),
+                    DevicePtr::from_buf_offset(buf, phys * bytes),
+                    bytes,
+                    dma_stream,
+                )?;
+                off = off.saturating_add(bytes);
+            }
+        }
+        ops_mem::event_record(done_event, dma_stream)?;
+        Ok(off)
+    }
+
+    pub(super) fn prefetch_kv_block_from_host_async_impl(
+        &self,
+        src_host_buf: HostPtr,
+        block_id: usize,
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        if self.comp_cache_ratios.is_empty() || !self.owns_kv_block_impl(block_id) {
+            ops_mem::event_record(done_event, dma_stream)?;
+            return Ok(0);
+        }
+        if src_host_buf.is_null() {
+            bail!("DeepseekV41Rank::prefetch_kv_block_from_host_async: null src_host_buf");
+        }
+        let phys = block_id / self.dcp_size.max(1);
+        let mut off = 0usize;
+        for (i, &ratio) in self.comp_cache_ratios.iter().enumerate() {
+            let comp_bs = (self.block_size / ratio.max(1)) as usize;
+            for (buf, bytes) in [
+                (&self.comp_kv_i8[i], comp_bs * 512),
+                (&self.comp_kv_scales[i], comp_bs * 8 * 4),
+                (&self.k_idx_i8[i], comp_bs * 128),
+                (&self.k_idx_scales[i], comp_bs * 2 * 4),
+            ] {
+                ops_mem::memcpy_h2d_host_async(
+                    DeviceMutPtr::from_buf_offset(buf, phys * bytes),
+                    src_host_buf.byte_add(off),
+                    bytes,
+                    dma_stream,
+                )?;
+                off = off.saturating_add(bytes);
+            }
+        }
+        ops_mem::event_record(done_event, dma_stream)?;
+        Ok(off)
+    }
+
+    #[inline]
     pub(super) fn prefix_state_host_bytes_per_slot(&self) -> usize {
         let ring_slot_bytes = (DSV41_WIN_RING_LEN as usize) * 512 * 2;
         let c2_slot_bytes = 2 * 512 * 4;

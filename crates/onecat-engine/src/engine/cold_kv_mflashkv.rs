@@ -5,6 +5,11 @@
 // Zero-`unsafe` adapter implementing `onecat_kv::L3NvmeBlockIo` on top of `onecat_ops::mflashkv::MFlashKvClient`
 // AND providing GPU-Direct slab read/write helpers for Partition C (`base_lba >= 68_157_440`).
 
+#[path = "cold_kv_mflashkv_host.rs"]
+mod host;
+
+pub(super) use host::RankHiCacheHost;
+
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
@@ -39,19 +44,24 @@ impl Default for ColdKvMFlashConfig {
             chunk_blocks: 64,
             base_lba: MIN_SAFE_COLD_KV_BASE_LBA,
             max_size_gib: 0.0,
-            comp_arena_fraction: 0.75,
+            comp_arena_fraction: 0.70,
         }
     }
 }
 
 impl ColdKvMFlashConfig {
+    /// Returns `true` when `ONECAT_COLD_KV_MFLASHKV` enables raw NVMe Partition C Cold KV.
+    #[inline]
+    pub fn is_enabled() -> bool {
+        std::env::var("ONECAT_COLD_KV_MFLASHKV")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
+    }
+
     /// Reads optional Partition C Cold KV configuration from environment variables.
     /// Returns `None` unless `ONECAT_COLD_KV_MFLASHKV=1` is set.
     pub fn from_env() -> Option<Self> {
-        let enabled = std::env::var("ONECAT_COLD_KV_MFLASHKV")
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"));
-        if !enabled {
+        if !Self::is_enabled() {
             return None;
         }
         let mut cfg = Self::default();
@@ -77,8 +87,65 @@ impl ColdKvMFlashConfig {
         {
             cfg.max_size_gib = g;
         }
+        if let Ok(v) = std::env::var("ONECAT_COLD_KV_MFLASHKV_COMP_FRACTION")
+            && let Ok(f) = v.trim().parse::<f64>()
+            && f.is_finite()
+            && (0.1..=0.95).contains(&f)
+        {
+            cfg.comp_arena_fraction = f;
+        }
         Some(cfg)
     }
+}
+
+/// Computes exact `(comp_slots, win_slots)` for scheduler `L2HostHiCache` sizing from the
+/// Partition C usable byte budget reported by workers (zero RAM overhead, 1:1 with Partition C).
+pub(super) fn mflashkv_scheduler_caps(
+    usable_bytes: usize,
+    kv_block_bytes: usize,
+    gdn_slot_bytes: usize,
+) -> Option<(usize, usize)> {
+    let cfg = ColdKvMFlashConfig::from_env()?;
+    mflashkv_scheduler_caps_for_cfg(&cfg, usable_bytes, kv_block_bytes, gdn_slot_bytes)
+}
+
+fn mflashkv_scheduler_caps_for_cfg(
+    cfg: &ColdKvMFlashConfig,
+    usable_bytes: usize,
+    kv_block_bytes: usize,
+    gdn_slot_bytes: usize,
+) -> Option<(usize, usize)> {
+    if usable_bytes < L3_LBA_BYTES || kv_block_bytes == 0 {
+        return None;
+    }
+    let usable_lbas = (usable_bytes / L3_LBA_BYTES) as u64;
+    let comp_slot_lbas = u32::try_from(kv_block_bytes.div_ceil(L3_LBA_BYTES)).ok()?;
+    let win_slot_lbas = if gdn_slot_bytes > 0 {
+        u32::try_from(gdn_slot_bytes.div_ceil(L3_LBA_BYTES)).ok()?
+    } else {
+        1
+    };
+    let frac = if gdn_slot_bytes > 0 {
+        cfg.comp_arena_fraction
+    } else {
+        0.95
+    };
+    let layout = L3DualArenaLayout::compute(
+        usable_lbas,
+        0,
+        None,
+        comp_slot_lbas,
+        win_slot_lbas,
+        frac,
+        false,
+    )
+    .ok()?;
+    let win_slots = if gdn_slot_bytes > 0 {
+        layout.win_capacity
+    } else {
+        0
+    };
+    Some((layout.comp_capacity, win_slots))
 }
 
 /// Bridges [`MFlashKvClient`] to `onecat-kv`'s [`L3NvmeBlockIo`] trait.
@@ -375,5 +442,39 @@ mod tests {
         assert_eq!(readback, payload);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn scheduler_caps_match_partition_c_dual_arena_layout() {
+        // Exact agentk Partition C geometry: total_lbas=125_026_902, base=68_157_440, tail=16_384.
+        let cfg = ColdKvMFlashConfig::default();
+        let total_lbas: u64 = 125_026_902;
+        let usable_lbas: u64 = total_lbas - MIN_SAFE_COLD_KV_BASE_LBA - 16_384;
+        let usable_bytes = (usable_lbas as usize) * L3_LBA_BYTES;
+        let kv_block_bytes = 27_200usize; // DeepSeek-V4.1 4 KV sources
+        let gdn_slot_bytes = 5_910_528usize; // DeepSeek-V4.1 40-layer window + 3 C2 prefix state
+        let (comp_cap, win_cap) =
+            mflashkv_scheduler_caps_for_cfg(&cfg, usable_bytes, kv_block_bytes, gdn_slot_bytes)
+                .expect("caps should be computed");
+        let worker_layout = L3DualArenaLayout::compute(
+            total_lbas,
+            cfg.base_lba,
+            None,
+            kv_block_bytes.div_ceil(L3_LBA_BYTES) as u32,
+            gdn_slot_bytes.div_ceil(L3_LBA_BYTES) as u32,
+            cfg.comp_arena_fraction,
+            true,
+        )
+        .expect("worker layout should succeed");
+        assert_eq!(comp_cap, worker_layout.comp_capacity);
+        assert_eq!(win_cap, worker_layout.win_capacity);
+        assert!(
+            comp_cap > 5_000_000,
+            "expected >5M cold KV blocks, got {comp_cap}"
+        );
+        assert!(
+            win_cap > 10_000,
+            "expected >10K window checkpoints, got {win_cap}"
+        );
     }
 }

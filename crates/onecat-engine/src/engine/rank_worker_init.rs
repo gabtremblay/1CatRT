@@ -713,11 +713,9 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         graph_max_kv_len: runner.graph_max_kv_len(),
         kv_host_bytes_per_block: runner.kv_host_bytes_per_block(),
         gdn_host_bytes_per_slot: runner.gdn_host_bytes_per_slot(),
-        prefix_hicache_bytes_per_rank: super::host_kv_slab::effective_prefix_hicache_bytes(
-            &ctx.plan,
-            ctx.world_size,
-            runner.l1_hot_kv_blocks() < runner.usable_kv_blocks(),
-        ),
+        prefix_hicache_bytes_per_rank: hicache_host
+            .as_ref()
+            .map_or(0, RankHiCacheHost::reported_budget_bytes),
         l2_state_slots: state_slab.as_ref().map_or(0, HostStateSlab::max_slots),
         max_rows_after_saved_state: runner.max_rows_after_saved_state(),
         supports_decode_frontier_checkpoints: runner.supports_decode_frontier_checkpoints(),

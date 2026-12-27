@@ -59,7 +59,7 @@ pub(super) fn hicache_max_gdn_host_bufs(per_rank_bytes: usize, gdn_slot_bytes: u
 /// A prefix hit must restore the per-sequence state a model keeps outside the KV blocks, and only a
 /// prefix snapshot slot holds it; a model without such state has nothing to restore.
 #[inline]
-pub(super) fn prefix_state_restorable(
+pub(crate) fn prefix_state_restorable(
     has_recurrent_prefix_state: bool,
     num_prefix_state_slots: usize,
 ) -> bool {
@@ -68,7 +68,7 @@ pub(super) fn prefix_state_restorable(
 
 /// An L2 HiCache block of a model with per-sequence state must carry that state to the host.
 #[inline]
-pub(super) fn hicache_carries_prefix_state(
+pub(crate) fn hicache_carries_prefix_state(
     has_recurrent_prefix_state: bool,
     state_host_bytes_per_slot: usize,
 ) -> bool {
@@ -231,6 +231,33 @@ impl SchedulerRebuildConfig {
         if allow_prefix_reuse
             && supports_hicache
             && prefix_hicache_bytes_per_rank > 0
+            && kv_host_bytes_per_block > 0
+            && let Some((comp_slots, win_slots)) = super::cold_kv_mflashkv::mflashkv_scheduler_caps(
+                prefix_hicache_bytes_per_rank,
+                kv_host_bytes_per_block,
+                gdn_host_bytes_per_slot,
+            )
+        {
+            scheduler.enable_hicache(
+                comp_slots.saturating_mul(kv_host_bytes_per_block),
+                kv_host_bytes_per_block,
+            );
+            if gdn_host_bytes_per_slot > 0 && win_slots > 0 {
+                scheduler.set_hicache_max_gdn_snapshots(win_slots);
+            }
+            info!(
+                comp_slots,
+                cold_kv_tokens = comp_slots.saturating_mul(self.block_size),
+                win_slots,
+                nvme_gib = format_args!(
+                    "{:.2}",
+                    prefix_hicache_bytes_per_rank as f64 / (1024.0 * 1024.0 * 1024.0)
+                ),
+                "enabled MFlashKV Partition C Cold KV in scheduler"
+            );
+        } else if allow_prefix_reuse
+            && supports_hicache
+            && prefix_hicache_bytes_per_rank > 0
             && eff_bpb > 0
             && prefix_hicache_bytes_per_rank >= eff_bpb
         {
@@ -255,7 +282,7 @@ const MAX_RECYCLED_GDN_HOST_BUFS: usize = 32;
 /// Returns `true` only when an L2 slot previously held a different `block_hash`, so re-evicting
 /// the same content-addressed block without a GDN snapshot never deletes its host GDN buffer.
 #[inline]
-pub(super) fn should_clear_gdn_buf_on_evict(prev_hash: Option<u64>, new_hash: u64) -> bool {
+pub(crate) fn should_clear_gdn_buf_on_evict(prev_hash: Option<u64>, new_hash: u64) -> bool {
     prev_hash.is_some_and(|h| h != new_hash)
 }
 
@@ -277,7 +304,7 @@ impl Drop for NumaInterleaveGuard {
 
 /// Process-wide registry deduplicating identical L2 HiCache KV host slabs across TP ranks
 /// within the same `kv_replica_group` (e.g. TP4 with 1 KV head at `dcp_size == 1`).
-pub(super) struct SharedHostKvRegistry {
+pub(crate) struct SharedHostKvRegistry {
     // Minimum hot blocks and whether every rank can enter overflow.
     hot_pool: Mutex<(usize, bool)>,
     groups: Mutex<HashMap<usize, Arc<PinnedBuf<u8>>>>,
@@ -379,9 +406,12 @@ impl HostSlotBuf {
     }
 }
 
+pub(super) use super::cold_kv_mflashkv::RankHiCacheHost;
+
 /// Per-rank pinned CPU host slab & dedicated async DMA stream for batched `page_first` L2 HiCache.
-pub(super) struct RankHiCacheHost {
+pub(crate) struct RankRamHiCacheHost {
     kv_slab: Arc<PinnedBuf<u8>>,
+    rank_budget_bytes: usize,
     kv_block_bytes: usize,
     max_slots: usize,
     gdn_slot_bytes: usize,
@@ -397,9 +427,14 @@ pub(super) struct RankHiCacheHost {
     dma_done_ev: Event,
 }
 
-impl RankHiCacheHost {
+impl RankRamHiCacheHost {
+    #[inline]
+    pub(crate) fn rank_budget_bytes(&self) -> usize {
+        self.rank_budget_bytes
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn alloc(
+    pub(crate) fn alloc(
         sess: &Session,
         rank: usize,
         world_size: usize,
@@ -468,6 +503,7 @@ impl RankHiCacheHost {
         let max_gdn_host_bufs = hicache_max_gdn_host_bufs(per_rank_bytes, gdn_slot_bytes);
         Ok(Some(Self {
             kv_slab,
+            rank_budget_bytes: per_rank_bytes,
             kv_block_bytes,
             max_slots,
             gdn_slot_bytes,
@@ -717,7 +753,7 @@ impl RankHiCacheHost {
     }
 }
 
-impl Drop for RankHiCacheHost {
+impl Drop for RankRamHiCacheHost {
     fn drop(&mut self) {
         let _ = self.dma_stream.sync();
     }

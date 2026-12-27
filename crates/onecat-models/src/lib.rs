@@ -495,6 +495,12 @@ pub trait ModelRunner: Send {
         0
     }
 
+    /// Returns `true` when this rank physically stores `block_id` (`true` for `dcp_size == 1`;
+    /// `(block_id % dcp_size) == dcp_rank` for DCP-sharded KV runners).
+    fn owns_kv_block(&self, _block_id: usize) -> bool {
+        true
+    }
+
     /// Asynchronously evicts one L1 GPU KV block into a caller-owned pinned host buffer on
     /// `dma_stream` and records `done_event`.
     fn evict_kv_block_to_host_async(
