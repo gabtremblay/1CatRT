@@ -13877,6 +13877,821 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         Some("zero_src_f32"),
         offset_of!(ffi::OnecatCommPushRmsNormF32Desc, zero_src_f32),
     ),
+    (
+        "OnecatMoeExl3Had128Desc",
+        None,
+        size_of::<ffi::OnecatMoeExl3Had128Desc>(),
+    ),
+    (
+        "OnecatMoeExl3Had128Desc",
+        Some("out_fp16"),
+        offset_of!(ffi::OnecatMoeExl3Had128Desc, out_fp16),
+    ),
+    (
+        "OnecatMoeExl3Had128Desc",
+        Some("in_fp16"),
+        offset_of!(ffi::OnecatMoeExl3Had128Desc, in_fp16),
+    ),
+    (
+        "OnecatMoeExl3Had128Desc",
+        Some("pre_scale_fp16"),
+        offset_of!(ffi::OnecatMoeExl3Had128Desc, pre_scale_fp16),
+    ),
+    (
+        "OnecatMoeExl3Had128Desc",
+        Some("post_scale_fp16"),
+        offset_of!(ffi::OnecatMoeExl3Had128Desc, post_scale_fp16),
+    ),
+    (
+        "OnecatMoeExl3Had128Desc",
+        Some("rows"),
+        offset_of!(ffi::OnecatMoeExl3Had128Desc, rows),
+    ),
+    (
+        "OnecatMoeExl3Had128Desc",
+        Some("cols"),
+        offset_of!(ffi::OnecatMoeExl3Had128Desc, cols),
+    ),
+    (
+        "OnecatMoeExl3ReconstructDesc",
+        None,
+        size_of::<ffi::OnecatMoeExl3ReconstructDesc>(),
+    ),
+    (
+        "OnecatMoeExl3ReconstructDesc",
+        Some("out_fp16"),
+        offset_of!(ffi::OnecatMoeExl3ReconstructDesc, out_fp16),
+    ),
+    (
+        "OnecatMoeExl3ReconstructDesc",
+        Some("trellis"),
+        offset_of!(ffi::OnecatMoeExl3ReconstructDesc, trellis),
+    ),
+    (
+        "OnecatMoeExl3ReconstructDesc",
+        Some("kb"),
+        offset_of!(ffi::OnecatMoeExl3ReconstructDesc, kb),
+    ),
+    (
+        "OnecatMoeExl3ReconstructDesc",
+        Some("nb_out"),
+        offset_of!(ffi::OnecatMoeExl3ReconstructDesc, nb_out),
+    ),
+    (
+        "OnecatMoeExl3ReconstructDesc",
+        Some("nb_full"),
+        offset_of!(ffi::OnecatMoeExl3ReconstructDesc, nb_full),
+    ),
+    (
+        "OnecatMoeExl3ReconstructDesc",
+        Some("nb_offset"),
+        offset_of!(ffi::OnecatMoeExl3ReconstructDesc, nb_offset),
+    ),
+    (
+        "OnecatMoeExl3ReconstructDesc",
+        Some("k2"),
+        offset_of!(ffi::OnecatMoeExl3ReconstructDesc, k2),
+    ),
+    (
+        "OnecatMoeExl3PrefillGatherDesc",
+        None,
+        size_of::<ffi::OnecatMoeExl3PrefillGatherDesc>(),
+    ),
+    (
+        "OnecatMoeExl3PrefillGatherDesc",
+        Some("x_rot_fp16"),
+        offset_of!(ffi::OnecatMoeExl3PrefillGatherDesc, x_rot_fp16),
+    ),
+    (
+        "OnecatMoeExl3PrefillGatherDesc",
+        Some("x_full_fp16"),
+        offset_of!(ffi::OnecatMoeExl3PrefillGatherDesc, x_full_fp16),
+    ),
+    (
+        "OnecatMoeExl3PrefillGatherDesc",
+        Some("token_indices"),
+        offset_of!(ffi::OnecatMoeExl3PrefillGatherDesc, token_indices),
+    ),
+    (
+        "OnecatMoeExl3PrefillGatherDesc",
+        Some("w13_suh_fp16"),
+        offset_of!(ffi::OnecatMoeExl3PrefillGatherDesc, w13_suh_fp16),
+    ),
+    (
+        "OnecatMoeExl3PrefillGatherDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatMoeExl3PrefillGatherDesc, num_tokens),
+    ),
+    (
+        "OnecatMoeExl3PrefillGatherDesc",
+        Some("num_projs"),
+        offset_of!(ffi::OnecatMoeExl3PrefillGatherDesc, num_projs),
+    ),
+    (
+        "OnecatMoeExl3PrefillGatherDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatMoeExl3PrefillGatherDesc, hidden_size),
+    ),
+    (
+        "OnecatMoeExl3PrefillEpilogueDesc",
+        None,
+        size_of::<ffi::OnecatMoeExl3PrefillEpilogueDesc>(),
+    ),
+    (
+        "OnecatMoeExl3PrefillEpilogueDesc",
+        Some("inter_rot_fp16"),
+        offset_of!(ffi::OnecatMoeExl3PrefillEpilogueDesc, inter_rot_fp16),
+    ),
+    (
+        "OnecatMoeExl3PrefillEpilogueDesc",
+        Some("g_rot_fp16"),
+        offset_of!(ffi::OnecatMoeExl3PrefillEpilogueDesc, g_rot_fp16),
+    ),
+    (
+        "OnecatMoeExl3PrefillEpilogueDesc",
+        Some("u_rot_fp16"),
+        offset_of!(ffi::OnecatMoeExl3PrefillEpilogueDesc, u_rot_fp16),
+    ),
+    (
+        "OnecatMoeExl3PrefillEpilogueDesc",
+        Some("route_weights"),
+        offset_of!(ffi::OnecatMoeExl3PrefillEpilogueDesc, route_weights),
+    ),
+    (
+        "OnecatMoeExl3PrefillEpilogueDesc",
+        Some("w13_svh_fp16"),
+        offset_of!(ffi::OnecatMoeExl3PrefillEpilogueDesc, w13_svh_fp16),
+    ),
+    (
+        "OnecatMoeExl3PrefillEpilogueDesc",
+        Some("w2_suh_fp16"),
+        offset_of!(ffi::OnecatMoeExl3PrefillEpilogueDesc, w2_suh_fp16),
+    ),
+    (
+        "OnecatMoeExl3PrefillEpilogueDesc",
+        Some("swiglu_limit"),
+        offset_of!(ffi::OnecatMoeExl3PrefillEpilogueDesc, swiglu_limit),
+    ),
+    (
+        "OnecatMoeExl3PrefillEpilogueDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatMoeExl3PrefillEpilogueDesc, num_tokens),
+    ),
+    (
+        "OnecatMoeExl3PrefillEpilogueDesc",
+        Some("inter_size"),
+        offset_of!(ffi::OnecatMoeExl3PrefillEpilogueDesc, inter_size),
+    ),
+    (
+        "OnecatMoeExl3PrefillEpilogueDesc",
+        Some("stride_gu"),
+        offset_of!(ffi::OnecatMoeExl3PrefillEpilogueDesc, stride_gu),
+    ),
+    (
+        "OnecatMoeExl3PrefillScatterDesc",
+        None,
+        size_of::<ffi::OnecatMoeExl3PrefillScatterDesc>(),
+    ),
+    (
+        "OnecatMoeExl3PrefillScatterDesc",
+        Some("out_acc_fp32"),
+        offset_of!(ffi::OnecatMoeExl3PrefillScatterDesc, out_acc_fp32),
+    ),
+    (
+        "OnecatMoeExl3PrefillScatterDesc",
+        Some("y_rot_fp16"),
+        offset_of!(ffi::OnecatMoeExl3PrefillScatterDesc, y_rot_fp16),
+    ),
+    (
+        "OnecatMoeExl3PrefillScatterDesc",
+        Some("token_indices"),
+        offset_of!(ffi::OnecatMoeExl3PrefillScatterDesc, token_indices),
+    ),
+    (
+        "OnecatMoeExl3PrefillScatterDesc",
+        Some("w2_svh_fp16"),
+        offset_of!(ffi::OnecatMoeExl3PrefillScatterDesc, w2_svh_fp16),
+    ),
+    (
+        "OnecatMoeExl3PrefillScatterDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatMoeExl3PrefillScatterDesc, num_tokens),
+    ),
+    (
+        "OnecatMoeExl3PrefillScatterDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatMoeExl3PrefillScatterDesc, hidden_size),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        None,
+        size_of::<ffi::OnecatMoeExl3DecodeGroupedDesc>(),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("out_fp32"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, out_fp32),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("x_fp16"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, x_fp16),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("w13_trellis"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, w13_trellis),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("w13_suh_fp16"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, w13_suh_fp16),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("w13_svh_fp16"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, w13_svh_fp16),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("w2_trellis"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, w2_trellis),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("w2_suh_fp16"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, w2_suh_fp16),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("w2_svh_fp16"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, w2_svh_fp16),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("ovf_w13_trellis"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, ovf_w13_trellis),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("ovf_w13_suh_fp16"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, ovf_w13_suh_fp16),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("ovf_w13_svh_fp16"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, ovf_w13_svh_fp16),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("ovf_w2_trellis"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, ovf_w2_trellis),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("ovf_w2_suh_fp16"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, ovf_w2_suh_fp16),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("ovf_w2_svh_fp16"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, ovf_w2_svh_fp16),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("route_slots"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, route_slots),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("route_tokens"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, route_tokens),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("route_weights"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, route_weights),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("tile_slot"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, tile_slot),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("tile_m"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, tile_m),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("tile_routes"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, tile_routes),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("ws_x_rot_fp16"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, ws_x_rot_fp16),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("ws_partial_fp32"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, ws_partial_fp32),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("ws_inter_rot_fp16"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, ws_inter_rot_fp16),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("num_routes"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, num_routes),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("num_tiles"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, num_tiles),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("max_m"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, max_m),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("num_suh_projs"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, num_suh_projs),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, hidden_size),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("inter_size"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, inter_size),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("k2"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, k2),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("split_k"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, split_k),
+    ),
+    (
+        "OnecatMoeExl3DecodeGroupedDesc",
+        Some("swiglu_limit"),
+        offset_of!(ffi::OnecatMoeExl3DecodeGroupedDesc, swiglu_limit),
+    ),
+    (
+        "OnecatMoeExl3SlabTransferDesc",
+        None,
+        size_of::<ffi::OnecatMoeExl3SlabTransferDesc>(),
+    ),
+    (
+        "OnecatMoeExl3SlabTransferDesc",
+        Some("host_slab"),
+        offset_of!(ffi::OnecatMoeExl3SlabTransferDesc, host_slab),
+    ),
+    (
+        "OnecatMoeExl3SlabTransferDesc",
+        Some("host_pin_bounce"),
+        offset_of!(ffi::OnecatMoeExl3SlabTransferDesc, host_pin_bounce),
+    ),
+    (
+        "OnecatMoeExl3SlabTransferDesc",
+        Some("gpu_bounce"),
+        offset_of!(ffi::OnecatMoeExl3SlabTransferDesc, gpu_bounce),
+    ),
+    (
+        "OnecatMoeExl3SlabTransferDesc",
+        Some("w13_trellis"),
+        offset_of!(ffi::OnecatMoeExl3SlabTransferDesc, w13_trellis),
+    ),
+    (
+        "OnecatMoeExl3SlabTransferDesc",
+        Some("w2_trellis"),
+        offset_of!(ffi::OnecatMoeExl3SlabTransferDesc, w2_trellis),
+    ),
+    (
+        "OnecatMoeExl3SlabTransferDesc",
+        Some("w13_suh"),
+        offset_of!(ffi::OnecatMoeExl3SlabTransferDesc, w13_suh),
+    ),
+    (
+        "OnecatMoeExl3SlabTransferDesc",
+        Some("w13_svh"),
+        offset_of!(ffi::OnecatMoeExl3SlabTransferDesc, w13_svh),
+    ),
+    (
+        "OnecatMoeExl3SlabTransferDesc",
+        Some("w2_suh"),
+        offset_of!(ffi::OnecatMoeExl3SlabTransferDesc, w2_suh),
+    ),
+    (
+        "OnecatMoeExl3SlabTransferDesc",
+        Some("w2_svh"),
+        offset_of!(ffi::OnecatMoeExl3SlabTransferDesc, w2_svh),
+    ),
+    (
+        "OnecatMoeExl3SlabTransferDesc",
+        Some("b0_w13_tr"),
+        offset_of!(ffi::OnecatMoeExl3SlabTransferDesc, b0_w13_tr),
+    ),
+    (
+        "OnecatMoeExl3SlabTransferDesc",
+        Some("b1_w2_tr"),
+        offset_of!(ffi::OnecatMoeExl3SlabTransferDesc, b1_w2_tr),
+    ),
+    (
+        "OnecatMoeExl3SlabTransferDesc",
+        Some("b2_w13_suh"),
+        offset_of!(ffi::OnecatMoeExl3SlabTransferDesc, b2_w13_suh),
+    ),
+    (
+        "OnecatMoeExl3SlabTransferDesc",
+        Some("b3_w13_svh"),
+        offset_of!(ffi::OnecatMoeExl3SlabTransferDesc, b3_w13_svh),
+    ),
+    (
+        "OnecatMoeExl3SlabTransferDesc",
+        Some("b4_w2_suh"),
+        offset_of!(ffi::OnecatMoeExl3SlabTransferDesc, b4_w2_suh),
+    ),
+    (
+        "OnecatMoeExl3SlabTransferDesc",
+        Some("b5_w2_svh"),
+        offset_of!(ffi::OnecatMoeExl3SlabTransferDesc, b5_w2_svh),
+    ),
+    (
+        "OnecatMoeExl3SlabTransferDesc",
+        Some("slot"),
+        offset_of!(ffi::OnecatMoeExl3SlabTransferDesc, slot),
+    ),
+    (
+        "OnecatMoeExl3DoorbellBeginDesc",
+        None,
+        size_of::<ffi::OnecatMoeExl3DoorbellBeginDesc>(),
+    ),
+    (
+        "OnecatMoeExl3DoorbellBeginDesc",
+        Some("x_fp16"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellBeginDesc, x_fp16),
+    ),
+    (
+        "OnecatMoeExl3DoorbellBeginDesc",
+        Some("topk_ids"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellBeginDesc, topk_ids),
+    ),
+    (
+        "OnecatMoeExl3DoorbellBeginDesc",
+        Some("topk_weights"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellBeginDesc, topk_weights),
+    ),
+    (
+        "OnecatMoeExl3DoorbellBeginDesc",
+        Some("slot_map"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellBeginDesc, slot_map),
+    ),
+    (
+        "OnecatMoeExl3DoorbellBeginDesc",
+        Some("dead_mask"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellBeginDesc, dead_mask),
+    ),
+    (
+        "OnecatMoeExl3DoorbellBeginDesc",
+        Some("n_pad"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellBeginDesc, n_pad),
+    ),
+    (
+        "OnecatMoeExl3DoorbellBeginDesc",
+        Some("layer_id"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellBeginDesc, layer_id),
+    ),
+    (
+        "OnecatMoeExl3DoorbellExecDesc",
+        None,
+        size_of::<ffi::OnecatMoeExl3DoorbellExecDesc>(),
+    ),
+    (
+        "OnecatMoeExl3DoorbellExecDesc",
+        Some("out_fp32"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellExecDesc, out_fp32),
+    ),
+    (
+        "OnecatMoeExl3DoorbellExecDesc",
+        Some("x_fp16"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellExecDesc, x_fp16),
+    ),
+    (
+        "OnecatMoeExl3DoorbellExecDesc",
+        Some("w13_trellis"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellExecDesc, w13_trellis),
+    ),
+    (
+        "OnecatMoeExl3DoorbellExecDesc",
+        Some("w13_suh_fp16"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellExecDesc, w13_suh_fp16),
+    ),
+    (
+        "OnecatMoeExl3DoorbellExecDesc",
+        Some("w13_svh_fp16"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellExecDesc, w13_svh_fp16),
+    ),
+    (
+        "OnecatMoeExl3DoorbellExecDesc",
+        Some("w2_trellis"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellExecDesc, w2_trellis),
+    ),
+    (
+        "OnecatMoeExl3DoorbellExecDesc",
+        Some("w2_suh_fp16"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellExecDesc, w2_suh_fp16),
+    ),
+    (
+        "OnecatMoeExl3DoorbellExecDesc",
+        Some("w2_svh_fp16"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellExecDesc, w2_svh_fp16),
+    ),
+    (
+        "OnecatMoeExl3DoorbellExecDesc",
+        Some("ws_x_rot_fp16"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellExecDesc, ws_x_rot_fp16),
+    ),
+    (
+        "OnecatMoeExl3DoorbellExecDesc",
+        Some("ws_partial_fp32"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellExecDesc, ws_partial_fp32),
+    ),
+    (
+        "OnecatMoeExl3DoorbellExecDesc",
+        Some("ws_inter_rot_fp16"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellExecDesc, ws_inter_rot_fp16),
+    ),
+    (
+        "OnecatMoeExl3DoorbellExecDesc",
+        Some("n_pad"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellExecDesc, n_pad),
+    ),
+    (
+        "OnecatMoeExl3DoorbellExecDesc",
+        Some("num_suh_projs"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellExecDesc, num_suh_projs),
+    ),
+    (
+        "OnecatMoeExl3DoorbellExecDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellExecDesc, hidden_size),
+    ),
+    (
+        "OnecatMoeExl3DoorbellExecDesc",
+        Some("inter_size"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellExecDesc, inter_size),
+    ),
+    (
+        "OnecatMoeExl3DoorbellExecDesc",
+        Some("k2"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellExecDesc, k2),
+    ),
+    (
+        "OnecatMoeExl3DoorbellExecDesc",
+        Some("split_k"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellExecDesc, split_k),
+    ),
+    (
+        "OnecatMoeExl3DoorbellExecDesc",
+        Some("swiglu_limit"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellExecDesc, swiglu_limit),
+    ),
+    (
+        "OnecatMoeExl3DoorbellExecDesc",
+        Some("layer_id"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellExecDesc, layer_id),
+    ),
+    (
+        "OnecatMoeExl3DoorbellExecDesc",
+        Some("timeout_ms"),
+        offset_of!(ffi::OnecatMoeExl3DoorbellExecDesc, timeout_ms),
+    ),
+    (
+        "OnecatMoeExl3CpuPoolConfigDesc",
+        None,
+        size_of::<ffi::OnecatMoeExl3CpuPoolConfigDesc>(),
+    ),
+    (
+        "OnecatMoeExl3CpuPoolConfigDesc",
+        Some("num_threads"),
+        offset_of!(ffi::OnecatMoeExl3CpuPoolConfigDesc, num_threads),
+    ),
+    (
+        "OnecatMoeExl3CpuPoolConfigDesc",
+        Some("decode_threads"),
+        offset_of!(ffi::OnecatMoeExl3CpuPoolConfigDesc, decode_threads),
+    ),
+    (
+        "OnecatMoeExl3CpuPoolConfigDesc",
+        Some("cpu_ids"),
+        offset_of!(ffi::OnecatMoeExl3CpuPoolConfigDesc, cpu_ids),
+    ),
+    (
+        "OnecatMoeExl3CpuPoolConfigDesc",
+        Some("num_cpu_ids"),
+        offset_of!(ffi::OnecatMoeExl3CpuPoolConfigDesc, num_cpu_ids),
+    ),
+    (
+        "OnecatMoeExl3CpuLayerDesc",
+        None,
+        size_of::<ffi::OnecatMoeExl3CpuLayerDesc>(),
+    ),
+    (
+        "OnecatMoeExl3CpuLayerDesc",
+        Some("layer_id"),
+        offset_of!(ffi::OnecatMoeExl3CpuLayerDesc, layer_id),
+    ),
+    (
+        "OnecatMoeExl3CpuLayerDesc",
+        Some("cold_packed"),
+        offset_of!(ffi::OnecatMoeExl3CpuLayerDesc, cold_packed),
+    ),
+    (
+        "OnecatMoeExl3CpuLayerDesc",
+        Some("slab_bytes"),
+        offset_of!(ffi::OnecatMoeExl3CpuLayerDesc, slab_bytes),
+    ),
+    (
+        "OnecatMoeExl3CpuLayerDesc",
+        Some("num_cold"),
+        offset_of!(ffi::OnecatMoeExl3CpuLayerDesc, num_cold),
+    ),
+    (
+        "OnecatMoeExl3CpuLayerDesc",
+        Some("k2"),
+        offset_of!(ffi::OnecatMoeExl3CpuLayerDesc, k2),
+    ),
+    (
+        "OnecatMoeExl3CpuLayerDesc",
+        Some("num_suh_projs"),
+        offset_of!(ffi::OnecatMoeExl3CpuLayerDesc, num_suh_projs),
+    ),
+    (
+        "OnecatMoeExl3CpuLayerDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatMoeExl3CpuLayerDesc, hidden_size),
+    ),
+    (
+        "OnecatMoeExl3CpuLayerDesc",
+        Some("inter_size"),
+        offset_of!(ffi::OnecatMoeExl3CpuLayerDesc, inter_size),
+    ),
+    (
+        "OnecatMoeExl3CpuLayerDesc",
+        Some("off0_w13_tr"),
+        offset_of!(ffi::OnecatMoeExl3CpuLayerDesc, off0_w13_tr),
+    ),
+    (
+        "OnecatMoeExl3CpuLayerDesc",
+        Some("off1_w2_tr"),
+        offset_of!(ffi::OnecatMoeExl3CpuLayerDesc, off1_w2_tr),
+    ),
+    (
+        "OnecatMoeExl3CpuLayerDesc",
+        Some("off2_w13_suh"),
+        offset_of!(ffi::OnecatMoeExl3CpuLayerDesc, off2_w13_suh),
+    ),
+    (
+        "OnecatMoeExl3CpuLayerDesc",
+        Some("off3_w13_svh"),
+        offset_of!(ffi::OnecatMoeExl3CpuLayerDesc, off3_w13_svh),
+    ),
+    (
+        "OnecatMoeExl3CpuLayerDesc",
+        Some("off4_w2_suh"),
+        offset_of!(ffi::OnecatMoeExl3CpuLayerDesc, off4_w2_suh),
+    ),
+    (
+        "OnecatMoeExl3CpuLayerDesc",
+        Some("off5_w2_svh"),
+        offset_of!(ffi::OnecatMoeExl3CpuLayerDesc, off5_w2_svh),
+    ),
+    (
+        "OnecatMoeExl3CpuLayerDesc",
+        Some("swiglu_limit"),
+        offset_of!(ffi::OnecatMoeExl3CpuLayerDesc, swiglu_limit),
+    ),
+    (
+        "OnecatMoeExl3CpuJobDesc",
+        None,
+        size_of::<ffi::OnecatMoeExl3CpuJobDesc>(),
+    ),
+    (
+        "OnecatMoeExl3CpuJobDesc",
+        Some("out_fp32"),
+        offset_of!(ffi::OnecatMoeExl3CpuJobDesc, out_fp32),
+    ),
+    (
+        "OnecatMoeExl3CpuJobDesc",
+        Some("x_fp16"),
+        offset_of!(ffi::OnecatMoeExl3CpuJobDesc, x_fp16),
+    ),
+    (
+        "OnecatMoeExl3CpuJobDesc",
+        Some("route_tok_idx"),
+        offset_of!(ffi::OnecatMoeExl3CpuJobDesc, route_tok_idx),
+    ),
+    (
+        "OnecatMoeExl3CpuJobDesc",
+        Some("route_cold_idx"),
+        offset_of!(ffi::OnecatMoeExl3CpuJobDesc, route_cold_idx),
+    ),
+    (
+        "OnecatMoeExl3CpuJobDesc",
+        Some("route_weights"),
+        offset_of!(ffi::OnecatMoeExl3CpuJobDesc, route_weights),
+    ),
+    (
+        "OnecatMoeExl3CpuJobDesc",
+        Some("cold_packed"),
+        offset_of!(ffi::OnecatMoeExl3CpuJobDesc, cold_packed),
+    ),
+    (
+        "OnecatMoeExl3CpuJobDesc",
+        Some("slab_bytes"),
+        offset_of!(ffi::OnecatMoeExl3CpuJobDesc, slab_bytes),
+    ),
+    (
+        "OnecatMoeExl3CpuJobDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatMoeExl3CpuJobDesc, num_tokens),
+    ),
+    (
+        "OnecatMoeExl3CpuJobDesc",
+        Some("num_routes"),
+        offset_of!(ffi::OnecatMoeExl3CpuJobDesc, num_routes),
+    ),
+    (
+        "OnecatMoeExl3CpuJobDesc",
+        Some("num_cold"),
+        offset_of!(ffi::OnecatMoeExl3CpuJobDesc, num_cold),
+    ),
+    (
+        "OnecatMoeExl3CpuJobDesc",
+        Some("k2"),
+        offset_of!(ffi::OnecatMoeExl3CpuJobDesc, k2),
+    ),
+    (
+        "OnecatMoeExl3CpuJobDesc",
+        Some("num_suh_projs"),
+        offset_of!(ffi::OnecatMoeExl3CpuJobDesc, num_suh_projs),
+    ),
+    (
+        "OnecatMoeExl3CpuJobDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatMoeExl3CpuJobDesc, hidden_size),
+    ),
+    (
+        "OnecatMoeExl3CpuJobDesc",
+        Some("inter_size"),
+        offset_of!(ffi::OnecatMoeExl3CpuJobDesc, inter_size),
+    ),
+    (
+        "OnecatMoeExl3CpuJobDesc",
+        Some("off0_w13_tr"),
+        offset_of!(ffi::OnecatMoeExl3CpuJobDesc, off0_w13_tr),
+    ),
+    (
+        "OnecatMoeExl3CpuJobDesc",
+        Some("off1_w2_tr"),
+        offset_of!(ffi::OnecatMoeExl3CpuJobDesc, off1_w2_tr),
+    ),
+    (
+        "OnecatMoeExl3CpuJobDesc",
+        Some("off2_w13_suh"),
+        offset_of!(ffi::OnecatMoeExl3CpuJobDesc, off2_w13_suh),
+    ),
+    (
+        "OnecatMoeExl3CpuJobDesc",
+        Some("off3_w13_svh"),
+        offset_of!(ffi::OnecatMoeExl3CpuJobDesc, off3_w13_svh),
+    ),
+    (
+        "OnecatMoeExl3CpuJobDesc",
+        Some("off4_w2_suh"),
+        offset_of!(ffi::OnecatMoeExl3CpuJobDesc, off4_w2_suh),
+    ),
+    (
+        "OnecatMoeExl3CpuJobDesc",
+        Some("off5_w2_svh"),
+        offset_of!(ffi::OnecatMoeExl3CpuJobDesc, off5_w2_svh),
+    ),
+    (
+        "OnecatMoeExl3CpuJobDesc",
+        Some("swiglu_limit"),
+        offset_of!(ffi::OnecatMoeExl3CpuJobDesc, swiglu_limit),
+    ),
 ];
 
 #[test]

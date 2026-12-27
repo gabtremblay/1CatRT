@@ -17,6 +17,7 @@ pub mod mflashkv;
 pub mod mhc;
 pub mod mla;
 pub mod moe;
+pub mod moe_exl3;
 pub mod norm_hc;
 pub mod runtime;
 pub mod spec;
@@ -84,7 +85,11 @@ pub use onecat_sys::ffi::{
     OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaLatent576PrepDesc, OnecatMlaPrepDesc,
     OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc,
     OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc, OnecatMoeActivation, OnecatMoeDenseDesc,
-    OnecatMoeDenseSoftcapDesc, OnecatMoeFp8Qpn8GuRepackDesc, OnecatMoeFp8Qpn8GuSharedDesc,
+    OnecatMoeDenseSoftcapDesc, OnecatMoeExl3CpuJobDesc, OnecatMoeExl3CpuLayerDesc,
+    OnecatMoeExl3CpuPoolConfigDesc, OnecatMoeExl3DecodeGroupedDesc, OnecatMoeExl3DoorbellBeginDesc,
+    OnecatMoeExl3DoorbellExecDesc, OnecatMoeExl3Had128Desc, OnecatMoeExl3PrefillEpilogueDesc,
+    OnecatMoeExl3PrefillGatherDesc, OnecatMoeExl3PrefillScatterDesc, OnecatMoeExl3ReconstructDesc,
+    OnecatMoeExl3SlabTransferDesc, OnecatMoeFp8Qpn8GuRepackDesc, OnecatMoeFp8Qpn8GuSharedDesc,
     OnecatMoeFusedDesc, OnecatMoeGgufDesc, OnecatMoeMxfp4ForwardDesc, OnecatMoeMxfp4LatentDesc,
     OnecatMoeMxfp4PrepackDesc, OnecatMoeMxfp4QpnGuForwardDesc, OnecatMoeMxfp4QpnGuRepackDesc,
     OnecatMoeNvfp4GroupedDesc, OnecatMoeNvfp4PrepackDesc, OnecatMoeNvfp4SoftcapDesc,

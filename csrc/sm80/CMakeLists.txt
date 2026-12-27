@@ -46,8 +46,19 @@ set(ONECAT_RUNTIME_SRCS
   "${ONECAT_CORE_DIR}/runtime/graph_cache.cpp"
   "${ONECAT_CORE_DIR}/runtime/abort_coordinator.cpp"
   "${ONECAT_CORE_DIR}/runtime/cuda_trace.cpp"
+  "${ONECAT_CORE_DIR}/runtime/exl3_cpu_pool.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/runtime/backend_info.cpp"
 )
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+  list(APPEND ONECAT_RUNTIME_SRCS
+    "${ONECAT_CORE_DIR}/runtime/exl3_cpu_avx512_kernels.cpp"
+  )
+  set_source_files_properties(
+    "${ONECAT_CORE_DIR}/runtime/exl3_cpu_avx512_kernels.cpp"
+    PROPERTIES COMPILE_OPTIONS
+      "-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni;-mavx512vbmi2;-mavx512bf16;-mf16c;-mfma"
+  )
+endif()
 
 # L1 Shared Communicator sources (NVLink P2P LL + PCIe LL + NCCL dlopen)
 file(GLOB ONECAT_COMM_SRCS CONFIGURE_DEPENDS

@@ -116,8 +116,8 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 174u) {
-    std::fprintf(stderr, "[FAIL] expected 174 guarded ABI structs, got %zu\n",
+  if (num_structs != 186u) {
+    std::fprintf(stderr, "[FAIL] expected 186 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }
@@ -173,6 +173,18 @@ int main() {
       "OnecatPad3dIm2colDesc",
       "OnecatAudioConv1dDesc",
       "OnecatAudioConvTranspose1dDesc",
+      "OnecatMoeExl3Had128Desc",
+      "OnecatMoeExl3ReconstructDesc",
+      "OnecatMoeExl3PrefillGatherDesc",
+      "OnecatMoeExl3PrefillEpilogueDesc",
+      "OnecatMoeExl3PrefillScatterDesc",
+      "OnecatMoeExl3DecodeGroupedDesc",
+      "OnecatMoeExl3SlabTransferDesc",
+      "OnecatMoeExl3DoorbellBeginDesc",
+      "OnecatMoeExl3DoorbellExecDesc",
+      "OnecatMoeExl3CpuPoolConfigDesc",
+      "OnecatMoeExl3CpuLayerDesc",
+      "OnecatMoeExl3CpuJobDesc",
   };
   for (const char* req : kRequiredStructs) {
     if (seen_structs.find(req) == seen_structs.end()) {
@@ -249,6 +261,18 @@ int main() {
   static_assert(sizeof(OnecatGemmFp8Qpn8StridedDpDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatCommQkvRecvSplitRmsNormDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatCommPushRmsNormF32Desc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMoeExl3Had128Desc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMoeExl3ReconstructDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMoeExl3PrefillGatherDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMoeExl3PrefillEpilogueDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMoeExl3PrefillScatterDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMoeExl3DecodeGroupedDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMoeExl3SlabTransferDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMoeExl3DoorbellBeginDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMoeExl3DoorbellExecDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMoeExl3CpuPoolConfigDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMoeExl3CpuLayerDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMoeExl3CpuJobDesc) > 0, "empty desc");
 
   std::printf(
       "[PASS] test_abi_layout: verified %zu ABI structs "

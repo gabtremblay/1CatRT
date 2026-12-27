@@ -18,6 +18,7 @@
 #include "onecat/ops_attention_qsa_index.h"
 #include "onecat/ops_attention_tiered_kv.h"
 #include "onecat/ops_moe.h"
+#include "onecat/ops_moe_exl3.h"
 #include "onecat/ops_ssm.h"
 #include "onecat/ops_spec_decode.h"
 #include "onecat/ops_vision.h"

@@ -147,6 +147,14 @@ pub struct OnecatHcPeerPoolImpl {
 pub struct OnecatSmPartitionImpl {
     _private: [u8; 0],
 }
+#[repr(C)]
+pub struct OnecatMoeExl3DoorbellImpl {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct OnecatMoeExl3CpuPoolImpl {
+    _private: [u8; 0],
+}
 
 pub type OnecatSession = *mut OnecatSessionImpl;
 
@@ -190,6 +198,8 @@ pub type OnecatTracer = *mut OnecatTracerImpl;
 pub type OnecatComm = *mut OnecatCommImpl;
 pub type OnecatHcPeerPool = *mut OnecatHcPeerPoolImpl;
 pub type OnecatSmPartition = *mut OnecatSmPartitionImpl;
+pub type OnecatMoeExl3Doorbell = *mut OnecatMoeExl3DoorbellImpl;
+pub type OnecatMoeExl3CpuPool = *mut OnecatMoeExl3CpuPoolImpl;
 
 // ============================================================================
 // types.h structs
@@ -9649,4 +9659,547 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatCommPushRmsNormF32Desc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+}
+
+// ============================================================================
+// ops_moe_exl3.h — EXL3 (mul1 codebook, Block-H128) GPU + Doorbell + CPU Pool
+// ============================================================================
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeExl3Had128Desc {
+    pub out_fp16: *mut c_void,
+    pub in_fp16: *const c_void,
+    pub pre_scale_fp16: *const c_void,
+    pub post_scale_fp16: *const c_void,
+    pub rows: i32,
+    pub cols: i32,
+}
+
+impl Default for OnecatMoeExl3Had128Desc {
+    fn default() -> Self {
+        Self {
+            out_fp16: std::ptr::null_mut(),
+            in_fp16: std::ptr::null(),
+            pre_scale_fp16: std::ptr::null(),
+            post_scale_fp16: std::ptr::null(),
+            rows: 0,
+            cols: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeExl3ReconstructDesc {
+    pub out_fp16: *mut c_void,
+    pub trellis: *const u16,
+    pub kb: i32,
+    pub nb_out: i32,
+    pub nb_full: i32,
+    pub nb_offset: i32,
+    pub k2: i32,
+}
+
+impl Default for OnecatMoeExl3ReconstructDesc {
+    fn default() -> Self {
+        Self {
+            out_fp16: std::ptr::null_mut(),
+            trellis: std::ptr::null(),
+            kb: 0,
+            nb_out: 0,
+            nb_full: 0,
+            nb_offset: 0,
+            k2: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeExl3PrefillGatherDesc {
+    pub x_rot_fp16: *mut c_void,
+    pub x_full_fp16: *const c_void,
+    pub token_indices: *const i64,
+    pub w13_suh_fp16: *const c_void,
+    pub num_tokens: i32,
+    pub num_projs: i32,
+    pub hidden_size: i32,
+}
+
+impl Default for OnecatMoeExl3PrefillGatherDesc {
+    fn default() -> Self {
+        Self {
+            x_rot_fp16: std::ptr::null_mut(),
+            x_full_fp16: std::ptr::null(),
+            token_indices: std::ptr::null(),
+            w13_suh_fp16: std::ptr::null(),
+            num_tokens: 0,
+            num_projs: 0,
+            hidden_size: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeExl3PrefillEpilogueDesc {
+    pub inter_rot_fp16: *mut c_void,
+    pub g_rot_fp16: *const c_void,
+    pub u_rot_fp16: *const c_void,
+    pub route_weights: *const f32,
+    pub w13_svh_fp16: *const c_void,
+    pub w2_suh_fp16: *const c_void,
+    pub swiglu_limit: f32,
+    pub num_tokens: i32,
+    pub inter_size: i32,
+    pub stride_gu: i32,
+}
+
+impl Default for OnecatMoeExl3PrefillEpilogueDesc {
+    fn default() -> Self {
+        Self {
+            inter_rot_fp16: std::ptr::null_mut(),
+            g_rot_fp16: std::ptr::null(),
+            u_rot_fp16: std::ptr::null(),
+            route_weights: std::ptr::null(),
+            w13_svh_fp16: std::ptr::null(),
+            w2_suh_fp16: std::ptr::null(),
+            swiglu_limit: 0.0,
+            num_tokens: 0,
+            inter_size: 0,
+            stride_gu: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeExl3PrefillScatterDesc {
+    pub out_acc_fp32: *mut f32,
+    pub y_rot_fp16: *const c_void,
+    pub token_indices: *const i64,
+    pub w2_svh_fp16: *const c_void,
+    pub num_tokens: i32,
+    pub hidden_size: i32,
+}
+
+impl Default for OnecatMoeExl3PrefillScatterDesc {
+    fn default() -> Self {
+        Self {
+            out_acc_fp32: std::ptr::null_mut(),
+            y_rot_fp16: std::ptr::null(),
+            token_indices: std::ptr::null(),
+            w2_svh_fp16: std::ptr::null(),
+            num_tokens: 0,
+            hidden_size: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeExl3DecodeGroupedDesc {
+    pub out_fp32: *mut f32,
+    pub x_fp16: *const c_void,
+    pub w13_trellis: *const u16,
+    pub w13_suh_fp16: *const c_void,
+    pub w13_svh_fp16: *const c_void,
+    pub w2_trellis: *const u16,
+    pub w2_suh_fp16: *const c_void,
+    pub w2_svh_fp16: *const c_void,
+    pub ovf_w13_trellis: *const u16,
+    pub ovf_w13_suh_fp16: *const c_void,
+    pub ovf_w13_svh_fp16: *const c_void,
+    pub ovf_w2_trellis: *const u16,
+    pub ovf_w2_suh_fp16: *const c_void,
+    pub ovf_w2_svh_fp16: *const c_void,
+    pub route_slots: *const i32,
+    pub route_tokens: *const i64,
+    pub route_weights: *const f32,
+    pub tile_slot: *const i32,
+    pub tile_m: *const i32,
+    pub tile_routes: *const i32,
+    pub ws_x_rot_fp16: *mut c_void,
+    pub ws_partial_fp32: *mut f32,
+    pub ws_inter_rot_fp16: *mut c_void,
+    pub num_routes: i32,
+    pub num_tiles: i32,
+    pub max_m: i32,
+    pub num_suh_projs: i32,
+    pub hidden_size: i32,
+    pub inter_size: i32,
+    pub k2: i32,
+    pub split_k: i32,
+    pub swiglu_limit: f32,
+}
+
+impl Default for OnecatMoeExl3DecodeGroupedDesc {
+    fn default() -> Self {
+        Self {
+            out_fp32: std::ptr::null_mut(),
+            x_fp16: std::ptr::null(),
+            w13_trellis: std::ptr::null(),
+            w13_suh_fp16: std::ptr::null(),
+            w13_svh_fp16: std::ptr::null(),
+            w2_trellis: std::ptr::null(),
+            w2_suh_fp16: std::ptr::null(),
+            w2_svh_fp16: std::ptr::null(),
+            ovf_w13_trellis: std::ptr::null(),
+            ovf_w13_suh_fp16: std::ptr::null(),
+            ovf_w13_svh_fp16: std::ptr::null(),
+            ovf_w2_trellis: std::ptr::null(),
+            ovf_w2_suh_fp16: std::ptr::null(),
+            ovf_w2_svh_fp16: std::ptr::null(),
+            route_slots: std::ptr::null(),
+            route_tokens: std::ptr::null(),
+            route_weights: std::ptr::null(),
+            tile_slot: std::ptr::null(),
+            tile_m: std::ptr::null(),
+            tile_routes: std::ptr::null(),
+            ws_x_rot_fp16: std::ptr::null_mut(),
+            ws_partial_fp32: std::ptr::null_mut(),
+            ws_inter_rot_fp16: std::ptr::null_mut(),
+            num_routes: 0,
+            num_tiles: 0,
+            max_m: 0,
+            num_suh_projs: 0,
+            hidden_size: 0,
+            inter_size: 0,
+            k2: 0,
+            split_k: 0,
+            swiglu_limit: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeExl3SlabTransferDesc {
+    pub host_slab: *mut c_void,
+    pub host_pin_bounce: *mut c_void,
+    pub gpu_bounce: *mut c_void,
+    pub w13_trellis: *mut c_void,
+    pub w2_trellis: *mut c_void,
+    pub w13_suh: *mut c_void,
+    pub w13_svh: *mut c_void,
+    pub w2_suh: *mut c_void,
+    pub w2_svh: *mut c_void,
+    pub b0_w13_tr: usize,
+    pub b1_w2_tr: usize,
+    pub b2_w13_suh: usize,
+    pub b3_w13_svh: usize,
+    pub b4_w2_suh: usize,
+    pub b5_w2_svh: usize,
+    pub slot: i32,
+}
+
+impl Default for OnecatMoeExl3SlabTransferDesc {
+    fn default() -> Self {
+        Self {
+            host_slab: std::ptr::null_mut(),
+            host_pin_bounce: std::ptr::null_mut(),
+            gpu_bounce: std::ptr::null_mut(),
+            w13_trellis: std::ptr::null_mut(),
+            w2_trellis: std::ptr::null_mut(),
+            w13_suh: std::ptr::null_mut(),
+            w13_svh: std::ptr::null_mut(),
+            w2_suh: std::ptr::null_mut(),
+            w2_svh: std::ptr::null_mut(),
+            b0_w13_tr: 0,
+            b1_w2_tr: 0,
+            b2_w13_suh: 0,
+            b3_w13_svh: 0,
+            b4_w2_suh: 0,
+            b5_w2_svh: 0,
+            slot: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeExl3DoorbellBeginDesc {
+    pub x_fp16: *const c_void,
+    pub topk_ids: *const i32,
+    pub topk_weights: *const f32,
+    pub slot_map: *const i32,
+    pub dead_mask: *const u8,
+    pub n_pad: i32,
+    pub layer_id: i32,
+}
+
+impl Default for OnecatMoeExl3DoorbellBeginDesc {
+    fn default() -> Self {
+        Self {
+            x_fp16: std::ptr::null(),
+            topk_ids: std::ptr::null(),
+            topk_weights: std::ptr::null(),
+            slot_map: std::ptr::null(),
+            dead_mask: std::ptr::null(),
+            n_pad: 0,
+            layer_id: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeExl3DoorbellExecDesc {
+    pub out_fp32: *mut f32,
+    pub x_fp16: *const c_void,
+    pub w13_trellis: *const u16,
+    pub w13_suh_fp16: *const c_void,
+    pub w13_svh_fp16: *const c_void,
+    pub w2_trellis: *const u16,
+    pub w2_suh_fp16: *const c_void,
+    pub w2_svh_fp16: *const c_void,
+    pub ws_x_rot_fp16: *mut c_void,
+    pub ws_partial_fp32: *mut f32,
+    pub ws_inter_rot_fp16: *mut c_void,
+    pub n_pad: i32,
+    pub num_suh_projs: i32,
+    pub hidden_size: i32,
+    pub inter_size: i32,
+    pub k2: i32,
+    pub split_k: i32,
+    pub swiglu_limit: f32,
+    pub layer_id: i32,
+    pub timeout_ms: i32,
+}
+
+impl Default for OnecatMoeExl3DoorbellExecDesc {
+    fn default() -> Self {
+        Self {
+            out_fp32: std::ptr::null_mut(),
+            x_fp16: std::ptr::null(),
+            w13_trellis: std::ptr::null(),
+            w13_suh_fp16: std::ptr::null(),
+            w13_svh_fp16: std::ptr::null(),
+            w2_trellis: std::ptr::null(),
+            w2_suh_fp16: std::ptr::null(),
+            w2_svh_fp16: std::ptr::null(),
+            ws_x_rot_fp16: std::ptr::null_mut(),
+            ws_partial_fp32: std::ptr::null_mut(),
+            ws_inter_rot_fp16: std::ptr::null_mut(),
+            n_pad: 0,
+            num_suh_projs: 0,
+            hidden_size: 0,
+            inter_size: 0,
+            k2: 0,
+            split_k: 0,
+            swiglu_limit: 0.0,
+            layer_id: 0,
+            timeout_ms: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeExl3CpuPoolConfigDesc {
+    pub num_threads: i32,
+    pub decode_threads: i32,
+    pub cpu_ids: *const i32,
+    pub num_cpu_ids: i32,
+}
+
+impl Default for OnecatMoeExl3CpuPoolConfigDesc {
+    fn default() -> Self {
+        Self {
+            num_threads: 0,
+            decode_threads: 0,
+            cpu_ids: std::ptr::null(),
+            num_cpu_ids: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeExl3CpuLayerDesc {
+    pub layer_id: i32,
+    pub cold_packed: *const u8,
+    pub slab_bytes: usize,
+    pub num_cold: i32,
+    pub k2: i32,
+    pub num_suh_projs: i32,
+    pub hidden_size: i32,
+    pub inter_size: i32,
+    pub off0_w13_tr: usize,
+    pub off1_w2_tr: usize,
+    pub off2_w13_suh: usize,
+    pub off3_w13_svh: usize,
+    pub off4_w2_suh: usize,
+    pub off5_w2_svh: usize,
+    pub swiglu_limit: f32,
+}
+
+impl Default for OnecatMoeExl3CpuLayerDesc {
+    fn default() -> Self {
+        Self {
+            layer_id: 0,
+            cold_packed: std::ptr::null(),
+            slab_bytes: 0,
+            num_cold: 0,
+            k2: 0,
+            num_suh_projs: 0,
+            hidden_size: 0,
+            inter_size: 0,
+            off0_w13_tr: 0,
+            off1_w2_tr: 0,
+            off2_w13_suh: 0,
+            off3_w13_svh: 0,
+            off4_w2_suh: 0,
+            off5_w2_svh: 0,
+            swiglu_limit: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeExl3CpuJobDesc {
+    pub out_fp32: *mut f32,
+    pub x_fp16: *const c_void,
+    pub route_tok_idx: *const i32,
+    pub route_cold_idx: *const i32,
+    pub route_weights: *const f32,
+    pub cold_packed: *const u8,
+    pub slab_bytes: usize,
+    pub num_tokens: i32,
+    pub num_routes: i32,
+    pub num_cold: i32,
+    pub k2: i32,
+    pub num_suh_projs: i32,
+    pub hidden_size: i32,
+    pub inter_size: i32,
+    pub off0_w13_tr: usize,
+    pub off1_w2_tr: usize,
+    pub off2_w13_suh: usize,
+    pub off3_w13_svh: usize,
+    pub off4_w2_suh: usize,
+    pub off5_w2_svh: usize,
+    pub swiglu_limit: f32,
+}
+
+impl Default for OnecatMoeExl3CpuJobDesc {
+    fn default() -> Self {
+        Self {
+            out_fp32: std::ptr::null_mut(),
+            x_fp16: std::ptr::null(),
+            route_tok_idx: std::ptr::null(),
+            route_cold_idx: std::ptr::null(),
+            route_weights: std::ptr::null(),
+            cold_packed: std::ptr::null(),
+            slab_bytes: 0,
+            num_tokens: 0,
+            num_routes: 0,
+            num_cold: 0,
+            k2: 0,
+            num_suh_projs: 0,
+            hidden_size: 0,
+            inter_size: 0,
+            off0_w13_tr: 0,
+            off1_w2_tr: 0,
+            off2_w13_suh: 0,
+            off3_w13_svh: 0,
+            off4_w2_suh: 0,
+            off5_w2_svh: 0,
+            swiglu_limit: 0.0,
+        }
+    }
+}
+
+crate::onecat_ffi_dispatch! {
+    pub fn onecat_moe_exl3_had128_scale(
+        desc: *const OnecatMoeExl3Had128Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_reconstruct_fp16(
+        desc: *const OnecatMoeExl3ReconstructDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_prefill_gather_had128(
+        desc: *const OnecatMoeExl3PrefillGatherDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_prefill_w13_epilogue(
+        desc: *const OnecatMoeExl3PrefillEpilogueDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_prefill_w2_scatter_add(
+        desc: *const OnecatMoeExl3PrefillScatterDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_decode_grouped_forward(
+        desc: *const OnecatMoeExl3DecodeGroupedDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_stage_slab_h2d(
+        desc: *const OnecatMoeExl3SlabTransferDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_pack_slab_d2h(
+        desc: *const OnecatMoeExl3SlabTransferDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_doorbell_create(
+        sess: OnecatSession,
+        out_db: *mut OnecatMoeExl3Doorbell,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_doorbell_destroy(db: OnecatMoeExl3Doorbell);
+    pub fn onecat_moe_exl3_doorbell_begin(
+        db: OnecatMoeExl3Doorbell,
+        desc: *const OnecatMoeExl3DoorbellBeginDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_doorbell_hot_wait_add(
+        db: OnecatMoeExl3Doorbell,
+        desc: *const OnecatMoeExl3DoorbellExecDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_doorbell_poll_status(
+        db: OnecatMoeExl3Doorbell,
+        out_fault: *mut u32,
+        out_fault_layer: *mut u32,
+        out_fault_turn: *mut u32,
+        out_seen_round_seq: *mut u32,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_doorbell_copy_seen(
+        db: OnecatMoeExl3Doorbell,
+        round_seq: u32,
+        layer_id: i32,
+        out_eids: *mut i32,
+        cap: i32,
+        out_n_seen: *mut i32,
+        out_n_hot: *mut i32,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_cpu_pool_create(
+        cfg: *const OnecatMoeExl3CpuPoolConfigDesc,
+        out_pool: *mut OnecatMoeExl3CpuPool,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_cpu_pool_destroy(pool: OnecatMoeExl3CpuPool);
+    pub fn onecat_moe_exl3_cpu_pool_register_layer(
+        pool: OnecatMoeExl3CpuPool,
+        desc: *const OnecatMoeExl3CpuLayerDesc,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_cpu_pool_submit(
+        pool: OnecatMoeExl3CpuPool,
+        desc: *const OnecatMoeExl3CpuJobDesc,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_cpu_pool_wait(
+        pool: OnecatMoeExl3CpuPool,
+        out_last_ms: *mut f64,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_cpu_pool_attach_doorbell(
+        pool: OnecatMoeExl3CpuPool,
+        db: OnecatMoeExl3Doorbell,
+        spin_us: i64,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_cpu_pool_set_doorbell_armed(
+        pool: OnecatMoeExl3CpuPool,
+        armed: bool,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_cpu_has_avx512_bf16() -> bool;
 }
