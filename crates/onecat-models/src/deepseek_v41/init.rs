@@ -543,7 +543,7 @@ impl DeepseekV41Rank {
         let dsv41_vision = super::spec_single::maybe_load_dsv41_vision(
             start_layer,
             sess,
-            &model_cfg.sources.model_dir,
+            &model_cfg.sources,
             hidden_size,
             stream,
         )?;

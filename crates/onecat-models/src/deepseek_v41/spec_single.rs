@@ -194,10 +194,12 @@ pub(super) fn compute_dsv41_kv_blocks(
 }
 
 /// Optionally loads the DeepSeek-V4.1 vision tower on stage 0 (opt-out via `ONECAT_DISABLE_VISION=1`).
+/// Checks `sources.model_dir` first, then falls back to `exl3_source_dir` (from `stage_info.json`
+/// or `ONECAT_EXL3_MODEL_DIR`) so pre-packed EXL3 directories keep full multimodal vision support.
 pub(super) fn maybe_load_dsv41_vision(
     start_layer: usize,
     sess: &Session,
-    model_dir: &Path,
+    sources: &ModelSources,
     hidden_size: i32,
     stream: OnecatStream,
 ) -> Result<Option<Box<onecat_vision::deepseek_vit::DeepseekV41VisionTower>>> {
@@ -208,15 +210,27 @@ pub(super) fn maybe_load_dsv41_vision(
     {
         return Ok(None);
     }
-    Ok(
-        onecat_vision::deepseek_vit::DeepseekV41VisionTower::try_load_from_model_dir(
-            sess,
-            model_dir,
-            hidden_size,
-            stream,
-        )?
-        .map(Box::new),
-    )
+    if let Some(vt) = onecat_vision::deepseek_vit::DeepseekV41VisionTower::try_load_from_model_dir(
+        sess,
+        &sources.model_dir,
+        hidden_size,
+        stream,
+    )? {
+        return Ok(Some(Box::new(vt)));
+    }
+    if let Some(src_dir) = super::exl3_loader::resolve_exl3_source_dir(sources)
+        && src_dir != sources.model_dir
+        && let Some(vt) =
+            onecat_vision::deepseek_vit::DeepseekV41VisionTower::try_load_from_model_dir(
+                sess,
+                &src_dir,
+                hidden_size,
+                stream,
+            )?
+    {
+        return Ok(Some(Box::new(vt)));
+    }
+    Ok(None)
 }
 
 impl DeepseekV41Rank {
