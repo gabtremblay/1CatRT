@@ -26,7 +26,30 @@ use super::types::{
     DSPARK_META_OFF_TOKENS, DSPARK_NOISE_TOKEN_ID,
 };
 
-const SINGLE_NODE_DSPARK_VRAM_RESERVE_BYTES: usize = 2_180_000_000;
+const SINGLE_NODE_DSPARK_VRAM_RESERVE_BYTES: usize = 2_300_000_000;
+
+/// Resolves the smallest captured CUDA Graph batch bucket `>= actual_b` for `base` (`MTP_DRAFT`
+/// or `MTP_SYNC`), even when the engine passed `bucket_size = None` because verify uses Dual-Lane.
+fn find_spec_graph_bucket(
+    graph_cache: &GraphCache,
+    base: u64,
+    actual_b: usize,
+    max_b: usize,
+    k: usize,
+    max_k: usize,
+    hint: Option<usize>,
+) -> Option<usize> {
+    if let Some(b) = hint
+        && b >= actual_b
+        && b <= max_b
+        && graph_cache.has(spec_graph_key(base, b, k, max_k))
+    {
+        return Some(b);
+    }
+    [actual_b, 1, 2, 4, 8, 16].into_iter().find(|&b| {
+        b >= actual_b && b <= max_b && graph_cache.has(spec_graph_key(base, b, k, max_k))
+    })
+}
 
 fn dspark_disabled_by_env() -> bool {
     std::env::var("ONECAT_EXL3_NO_DSPARK")
@@ -210,9 +233,17 @@ impl DeepseekV41Rank {
             return Ok(());
         }
         let k = plan.mtp_steps.clamp(1, DSPARK_BLOCK_SIZE);
+        let max_b = DSPARK_MAX_DRAFT_BATCH.min(self.step_io.max_batch).max(1);
         if let Some(dir) = dspark_dir {
             match self.load_dspark(sess, comm, dir, 4) {
                 Ok(true) => {
+                    // Keep zero-VRAM prompt 4-gram lookup active alongside DSpark-5 so exact
+                    // prompt/output spans (code, file-edit, JSON) draft in ~0.01 ms.
+                    self.ngram_drafter = Some(NgramLookupDrafter::new(
+                        k,
+                        max_b,
+                        self.step_io.max_batch + 8,
+                    ));
                     self.spec_max_steps = k;
                     self.spec_capture_k = k;
                     self.accel.spec_draft_steps = k;
@@ -220,7 +251,7 @@ impl DeepseekV41Rank {
                         rank = self.rank,
                         k,
                         dir = %dir.display(),
-                        "enabled single-node DeepSeek-V4.1 DSpark5 speculative decoding"
+                        "enabled single-node DeepSeek-V4.1 DSpark5 + 4-gram prompt-lookup speculative decoding"
                     );
                     return Ok(());
                 }
@@ -235,7 +266,6 @@ impl DeepseekV41Rank {
                 }
             }
         }
-        let max_b = DSPARK_MAX_DRAFT_BATCH.min(self.step_io.max_batch).max(1);
         self.ngram_drafter = Some(NgramLookupDrafter::new(
             k,
             max_b,
@@ -295,11 +325,15 @@ impl DeepseekV41Rank {
         if actual_b == 0 || k == 0 {
             return Ok(Vec::new());
         }
-        let graph_b = bucket_size.filter(|&b| {
-            b >= actual_b
-                && b <= DSPARK_MAX_DRAFT_BATCH
-                && graph_cache.has(spec_graph_key(MTP_DRAFT_GRAPH_BASE, b, k, max_k))
-        });
+        let graph_b = find_spec_graph_bucket(
+            graph_cache,
+            MTP_DRAFT_GRAPH_BASE,
+            actual_b,
+            DSPARK_MAX_DRAFT_BATCH,
+            k,
+            max_k,
+            bucket_size,
+        );
         let run_b = graph_b.unwrap_or(actual_b);
         let dummy_slot = self.dummy_state_slot;
         {
@@ -444,16 +478,24 @@ impl DeepseekV41Rank {
         let max_k = self.mtp_steps().max(1);
         let max_b = self.mtp_max_batch();
         let drafts = if self.dspark.is_some() {
-            self.dspark_draft_all_ranks(
-                sess,
-                comm,
-                graph_cache,
-                round,
-                bucket_size,
-                k,
-                max_k,
-                stream,
-            )?
+            if let Some(exact_drafts) = self
+                .ngram_drafter
+                .as_ref()
+                .and_then(|ng| ng.try_draft_exact_batch(round, 4))
+            {
+                exact_drafts
+            } else {
+                self.dspark_draft_all_ranks(
+                    sess,
+                    comm,
+                    graph_cache,
+                    round,
+                    bucket_size,
+                    k,
+                    max_k,
+                    stream,
+                )?
+            }
         } else if let Some(ngram) = self.ngram_drafter.as_ref() {
             ngram.draft_batch(round)
         } else {
@@ -501,9 +543,18 @@ impl DeepseekV41Rank {
 
         self.snapshot_verify_c2_by_slot(&verify_input.state_slots, k1, stream)?;
         if self.dspark.is_some() {
-            let sync_key = spec_graph_key(MTP_SYNC_GRAPH_BASE, eff_b, k, max_k);
-            if use_graph && graph_cache.has(sync_key) {
-                let run_count = eff_b * k1;
+            let sync_b = find_spec_graph_bucket(
+                graph_cache,
+                MTP_SYNC_GRAPH_BASE,
+                actual_b,
+                max_b.min(DSPARK_MAX_DRAFT_BATCH),
+                k,
+                max_k,
+                use_graph.then_some(eff_b).or(bucket_size),
+            );
+            if let Some(sb) = sync_b {
+                let sync_key = spec_graph_key(MTP_SYNC_GRAPH_BASE, sb, k, max_k);
+                let run_count = sb * k1;
                 {
                     let dspark = self.dspark_mut()?;
                     let mut idx = 0usize;

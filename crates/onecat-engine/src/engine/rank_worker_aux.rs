@@ -454,16 +454,18 @@ pub(super) fn execute_hicache_prefetches_lockstep(
 pub(super) fn prepare_step_lockstep(
     ctx: &RankCtx,
     st: &mut ActiveRankState,
-    input: &StepInput,
+    step: &StepDispatch,
     stream: OnecatStream,
 ) -> Result<()> {
+    let skip_logits = !step.input.is_pure_decode && step.input.logit_token_indices.is_empty();
     let runner = st.runner.as_mut();
+    runner.set_yoco_skip_post_kv(should_skip_yoco_post_kv(step, skip_logits));
     run_lockstep_cuda_alloc(
         ctx.world_size,
         &ctx.graph_barrier,
         &ctx.lockstep_failed_gen,
         &mut st.lockstep_gen,
-        || runner.prepare_step(&ctx.sess, input, stream),
+        || runner.prepare_step(&ctx.sess, &step.input, stream),
     )
 }
 
@@ -519,6 +521,19 @@ pub(super) fn run_mtp_prefill_sync(
     saves.extend(step.split_save.map(|(src, dst, _)| (src, dst)));
     st.runner
         .draft_prefix_sync(&step.input, &saves, false, stream)
+}
+
+/// Returns `true` when `step` is a pure single-sequence bulk prefill chunk with `>= 512`
+/// remaining prompt tokens and no prefix-state saves, so YOCO runners can stop right after
+/// their last KV-source layer (`forward_kv_only`).
+#[inline]
+pub(super) fn should_skip_yoco_post_kv(step: &StepDispatch, skip_logits: bool) -> bool {
+    skip_logits
+        && step.input.num_seqs == 1
+        && step.next_tokens.len() >= 512
+        && step.save_gdn_copies.is_empty()
+        && step.split_save.is_none()
+        && step.input.mtp_produces_output.iter().all(|&p| !p)
 }
 
 #[cfg(test)]

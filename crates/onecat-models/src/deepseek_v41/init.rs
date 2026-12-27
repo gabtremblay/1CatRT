@@ -789,6 +789,7 @@ impl DeepseekV41Rank {
             last_verify_state_slots: Vec::new(),
             spec_capture_k: 1,
             spec_max_steps: 0,
+            yoco_skip_post_kv: false,
         };
         rank_obj.init_single_node_spec(sess, tp_comm, plan, single_node_dspark_dir.as_deref())?;
         Ok(rank_obj)

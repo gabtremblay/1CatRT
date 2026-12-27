@@ -304,6 +304,10 @@ pub trait ModelRunner: Send {
     /// logical active slots back to the decoupled physical GDN pool.
     fn release_gdn_slots(&mut self, _slots: &[i32]) {}
 
+    /// Hints that the next single-sequence bulk prefill step has `>= 512` remaining prompt tokens
+    /// and no state checkpoint saves, allowing YOCO runners to stop after their last KV source layer.
+    fn set_yoco_skip_post_kv(&mut self, _skip: bool) {}
+
     /// Active acceleration profile resolved for this model runner.
     fn accel_profile(&self) -> Option<&AccelerationProfile> {
         None

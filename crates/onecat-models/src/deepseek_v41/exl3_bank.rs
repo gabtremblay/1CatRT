@@ -9,30 +9,29 @@ use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe_exl3::{
     self as ops_exl3, Exl3BankMutPtrs, Exl3BankPtrs, Exl3CpuLayerArgs, Exl3CpuPool, Exl3Doorbell,
-    Exl3LayerGeometry, Exl3SlabTransferArgs,
+    Exl3LayerGeometry,
 };
 use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, Event, HostMutPtr, HostPtr, OnecatStream, PinnedBuf,
-    Session, Stream, device_query,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, Event, HostPtr, OnecatStream, PinnedBuf, Session,
+    Stream, device_query,
 };
 use onecat_weights::{Exl3SlabLayout, compute_exl3_global_tier_plan, h128_tp_bounds};
-use tracing::{info, warn};
+use tracing::info;
 
 use super::types::DSV41_SWIGLU_LIMIT;
 
-pub(super) const EXL3_LRU_SLOTS: usize = 3;
-pub(super) const EXL3_OVF_SLOTS: usize = 8;
-pub(super) const EXL3_H2D_RING_SLOTS: usize = 8;
-pub(super) const EXL3_DOORBELL_DEFAULT_MAX_TOKENS: i32 = 8;
+pub(super) const EXL3_LRU_SLOTS: usize = 9;
+pub(super) const EXL3_OVF_SLOTS: usize = 9;
+pub(super) const EXL3_H2D_RING_SLOTS: usize = 9;
+pub(super) const EXL3_DOORBELL_DEFAULT_MAX_TOKENS: i32 = 3;
 pub(super) const EXL3_DUAL_LANE_MAX_TOKENS: i32 = 24;
 pub(super) const EXL3_PREFILL_CHUNK_ROWS: usize = 512;
 pub(super) const EXL3_YOCO_TAIL_ROWS: usize = 512;
 pub(super) const EXL3_DOORBELL_SPIN_US: i64 = 2500;
 pub(super) const EXL3_DOORBELL_TIMEOUT_MS: i32 = 4000;
-const EXL3_STRATA_HYSTERESIS_ROUNDS: u64 = 64;
-const EXL3_STRATA_EMA_DECAY: f32 = 0.985;
+const EXL3_DEFAULT_PIN_GB: f64 = 16.5;
 
-/// Computes symmetric Zen 4 core affinity `(num_threads, decode_threads, cpu_ids)` for `rank`.
+/// Computes Zen 4 core affinity `(num_threads, decode_threads, cpu_ids)` for `rank`.
 pub(super) fn resolve_zen4_cpu_pinning(
     rank: usize,
     tp_size: usize,
@@ -45,27 +44,28 @@ pub(super) fn resolve_zen4_cpu_pinning(
         .ok()
         .is_none_or(|v| !matches!(v.trim(), "0" | "false" | "off"));
 
-    let (n_th, cpu_ids) = if let Some(th) = env_th {
-        (th.max(1), Vec::new())
+    let (n_th, default_dec_th, cpu_ids) = if let Some(th) = env_th {
+        (th.max(1), th.max(1), Vec::new())
     } else if tp_size == 4 && n_cpus >= 16 {
-        // Asymmetric `asym_4422_pin` matching TP4 `inter_local=[640, 640, 512, 512]`:
-        // Ranks 0-1 carry 2.2x more cold compute (640 inter + 16% cold vs 512 inter + 9% cold)
-        // so they receive 2 physical cores + 2 SMT siblings each (`[0,1,8,9]`, `[2,3,10,11]`),
-        // while Ranks 2-3 receive 2 dedicated physical cores (`[4,5]`, `[6,7]`), leaving
-        // siblings `[12,13,14,15]` free for RankWorkers, Tokio HTTP, and MFlashKV NVMe I/O.
+        // ReVolta 4/4/4/4 Zen 4 affinity with asymmetric decode threads `[4, 4, 2, 2]`:
+        // - All 4 ranks get 4 threads (2 physical cores + 2 SMT siblings) for BF16 prefill
+        //   so Ranks 2-3 are never a 2x prefill straggler.
+        // - During decode (`max_m < 4`), Ranks 0-1 use all 4 threads (`[0,1,8,9]`, `[2,3,10,11]`)
+        //   while Ranks 2-3 use only their 2 physical cores (`[4,5]`, `[6,7]`), keeping siblings
+        //   `[12,13,14,15]` parked for RankWorkers, Tokio HTTP, and raw NVMe MFlashKV I/O.
         let r = rank % 4;
         let ids: Vec<i32> = if pin_enabled {
             match r {
                 0 => vec![0, 1, 8, 9],
                 1 => vec![2, 3, 10, 11],
-                2 => vec![4, 5],
-                _ => vec![6, 7],
+                2 => vec![4, 5, 12, 13],
+                _ => vec![6, 7, 14, 15],
             }
         } else {
             Vec::new()
         };
-        let nth = if r < 2 { 4 } else { 2 };
-        (nth, ids)
+        let dth = if r < 2 { 4 } else { 2 };
+        (4, dth, ids)
     } else if tp_size > 1 {
         let per = (n_cpus / tp_size).max(1);
         let ids = if pin_enabled {
@@ -75,7 +75,7 @@ pub(super) fn resolve_zen4_cpu_pinning(
         } else {
             Vec::new()
         };
-        (per, ids)
+        (per, per, ids)
     } else {
         let n = n_cpus.clamp(1, 8);
         let ids = if pin_enabled {
@@ -83,18 +83,13 @@ pub(super) fn resolve_zen4_cpu_pinning(
         } else {
             Vec::new()
         };
-        (n, ids)
+        (n, n, ids)
     };
 
     let env_dec = std::env::var("ONECAT_EXL3_CPU_DECODE_THREADS")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok());
-    let decode_th = if let Some(d) = env_dec {
-        d.clamp(1, n_th)
-    } else {
-        // All assigned threads spin in the primary pool (zero per-layer futex wakeups).
-        n_th
-    };
+    let decode_th = env_dec.map_or(default_dec_th, |d| d.clamp(1, n_th));
     (n_th, decode_th, cpu_ids)
 }
 
@@ -198,6 +193,7 @@ pub(super) struct Exl3LayerBank {
     pub(super) slot_map_host: Vec<i32>,
     pub(super) lru_owner_eid: Vec<i32>,
     pub(super) lru_last_tick: Vec<u64>,
+    pub(super) hot_expert_ids: Vec<usize>,
     pub(super) cold_slabs: Exl3HostSlabs,
     pub(super) cold_expert_ids: Vec<usize>,
     pub(super) ema_hits: Vec<f32>,
@@ -217,23 +213,28 @@ impl Exl3LayerBank {
         ]
     }
 
-    /// Selects the least-recently-used LRU slot index (`0..n_lru`) for a promotion.
-    pub(super) fn pick_lru_victim(&self) -> Option<usize> {
+    /// Selects the least-recently-used LRU slot (`0..n_lru`) whose `lru_last_tick != active_tick`
+    /// so an in-flight GPU hot batch reading an LRU slot is never overwritten concurrently.
+    pub(super) fn pick_lru_victim(&self, active_tick: u64) -> Option<usize> {
         if self.n_lru == 0 {
             return None;
         }
-        let mut best_idx = 0usize;
+        let mut best_idx: Option<usize> = None;
         let mut best_tick = u64::MAX;
         for (i, &eid) in self.lru_owner_eid.iter().enumerate() {
             if eid < 0 {
                 return Some(i);
             }
-            if self.lru_last_tick[i] < best_tick {
-                best_tick = self.lru_last_tick[i];
-                best_idx = i;
+            let t = self.lru_last_tick[i];
+            if t == active_tick {
+                continue;
+            }
+            if t < best_tick {
+                best_tick = t;
+                best_idx = Some(i);
             }
         }
-        Some(best_idx)
+        best_idx
     }
 }
 
@@ -247,6 +248,7 @@ pub(super) struct Exl3TieredBank {
     pub(super) ovf_gpu: Option<Exl3GpuSlotBank>,
     pub(super) d_gpu_bounce: DeviceBuffer,
     pub(super) h_pin_bounce: PinnedBuf<u8>,
+    pub(super) h_swap_d2h: PinnedBuf<u8>,
     pub(super) h2d_stream: Stream,
     pub(super) ev_h2d_ring: Vec<Event>,
     pub(super) ev_ovf_done: Vec<Event>,
@@ -257,6 +259,11 @@ pub(super) struct Exl3TieredBank {
     pub(super) last_seen_round: u32,
     pub(super) lru_tick: u64,
     pub(super) strata_round: u64,
+    pub(super) last_strata_eval_round: u64,
+    pub(super) hit_ema: f32,
+    pub(super) strata_enabled: bool,
+    pub(super) total_strata_swaps: u64,
+    pub(super) prefill_cpu_frac: f32,
 
     // Reusable GPU decode/doorbell scratch
     pub(super) d_ws_x_rot: DeviceBuffer,
@@ -346,7 +353,21 @@ impl Exl3TieredBank {
         let kv_reserve_gb: f64 = std::env::var("ONECAT_EXL3_KV_RESERVE_GB")
             .ok()
             .and_then(|s| s.trim().parse::<f64>().ok())
-            .unwrap_or(if inter_local > 512 { 0.33 } else { 0.35 });
+            .unwrap_or(0.55);
+        // Default 16.5 GiB THP `cudaHostRegister` warm-cold pinned slabs per rank (covers all
+        // 21 YOCO encoder layers 0..20 on R0/1 with zero bounce memcpy during bulk prefill and
+        // Dual-Lane DMA). `cudaHostRegister` on V100 consumes ~128 MiB of GPU page-table state.
+        let pin_budget_gb: f64 = std::env::var("ONECAT_EXL3_PIN_GB")
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .unwrap_or(EXL3_DEFAULT_PIN_GB)
+            .max(0.0);
+        let pin_budget_bytes = (pin_budget_gb * 1_073_741_824.0) as usize;
+        let pin_pt_reserve = if pin_budget_bytes > 0 {
+            128 * 1024 * 1024
+        } else {
+            0
+        };
         let exact_lru: usize = layer_k2
             .iter()
             .map(|&k2| {
@@ -362,6 +383,7 @@ impl Exl3TieredBank {
         let auto_vram_budget = (dev_info.free_vram_bytes as usize)
             .saturating_sub((kv_reserve_gb * 1_073_741_824.0) as usize)
             .saturating_sub(extra_vram_reserve_bytes)
+            .saturating_sub(pin_pt_reserve)
             .saturating_sub(lru_ovf_bytes);
         let vram_budget_bytes = std::env::var("ONECAT_EXL3_VRAM_GB")
             .ok()
@@ -369,16 +391,6 @@ impl Exl3TieredBank {
             .map_or(auto_vram_budget, |gb| {
                 ((gb.max(0.5) * 1_073_741_824.0) as usize).min(auto_vram_budget)
             });
-        // Default 0 GiB pinned cold slabs (zero GPU page-table VRAM tax on V100);
-        // opt-in `ONECAT_EXL3_PIN_PREFAULT=1` enables THP `cudaHostRegister` slabs.
-        let pin_prefault = std::env::var("ONECAT_EXL3_PIN_PREFAULT")
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"));
-        let pin_budget_gb: f64 = std::env::var("ONECAT_EXL3_PIN_GB")
-            .ok()
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .unwrap_or(if pin_prefault { 24.0 } else { 0.0 });
-        let pin_budget_bytes = (pin_budget_gb.max(0.0) * 1_073_741_824.0) as usize;
 
         let freq_path = super::exl3_loader::resolve_exl3_freq_path(model_dir);
 
@@ -405,6 +417,7 @@ impl Exl3TieredBank {
         let max_slab_bytes = max_layout.slab_bytes;
         let d_gpu_bounce = sess.alloc_buffer(EXL3_H2D_RING_SLOTS * max_slab_bytes)?;
         let mut h_pin_bounce = PinnedBuf::<u8>::zeroed(EXL3_H2D_RING_SLOTS * max_slab_bytes)?;
+        let h_swap_d2h = PinnedBuf::<u8>::zeroed(max_slab_bytes)?;
         let h2d_stream = Stream::new(sess, false)?;
         let mut ev_h2d_ring = Vec::with_capacity(EXL3_H2D_RING_SLOTS);
         let mut ev_ovf_done = Vec::with_capacity(EXL3_H2D_RING_SLOTS);
@@ -436,12 +449,7 @@ impl Exl3TieredBank {
             let mut slot_map_host = vec![-1i32; num_experts];
             let cold_total_bytes = n_cold * layout.slab_bytes;
             let mut cold_slabs = if cold_total_bytes > 0 && cold_total_bytes <= rem_pin_bytes {
-                let alloc = if pin_prefault {
-                    PinnedBuf::<u8>::prefaulted(sess.device_id(), cold_total_bytes)
-                } else {
-                    PinnedBuf::<u8>::zeroed(cold_total_bytes)
-                };
-                match alloc {
+                match PinnedBuf::<u8>::prefaulted(sess.device_id(), cold_total_bytes) {
                     Ok(buf) => {
                         rem_pin_bytes = rem_pin_bytes.saturating_sub(cold_total_bytes);
                         Exl3HostSlabs::Pinned(buf)
@@ -513,6 +521,7 @@ impl Exl3TieredBank {
                 slot_map_host,
                 lru_owner_eid: vec![-1i32; n_lru],
                 lru_last_tick: vec![0u64; n_lru],
+                hot_expert_ids: hot_ids.clone(),
                 cold_slabs,
                 cold_expert_ids: cold_ids.clone(),
                 ema_hits: vec![0.0f32; num_experts],
@@ -592,6 +601,7 @@ impl Exl3TieredBank {
             ovf_gpu,
             d_gpu_bounce,
             h_pin_bounce,
+            h_swap_d2h,
             h2d_stream,
             ev_h2d_ring,
             ev_ovf_done,
@@ -606,6 +616,13 @@ impl Exl3TieredBank {
             last_seen_round: 0,
             lru_tick: 0,
             strata_round: 0,
+            last_strata_eval_round: 0,
+            hit_ema: plan.hot_hit_ratio.clamp(0.5, 0.99) as f32,
+            strata_enabled: std::env::var("ONECAT_EXL3_STRATA")
+                .ok()
+                .is_none_or(|v| !matches!(v.trim(), "0" | "false" | "off")),
+            total_strata_swaps: 0,
+            prefill_cpu_frac: 0.48,
             d_ws_x_rot,
             d_ws_partial,
             d_ws_inter_rot,
@@ -646,137 +663,6 @@ impl Exl3TieredBank {
         }
         Ok(())
     }
-
-    /// Promotes a cold expert `eid` (at `cold_idx`) into a layer's LRU slot via `stage_slab_h2d`.
-    pub(super) fn promote_cold_into_lru(
-        &mut self,
-        local_layer: usize,
-        eid: usize,
-        cold_idx: usize,
-        stream: OnecatStream,
-    ) -> Result<Option<i32>> {
-        let layer = &mut self.layers[local_layer];
-        let Some(lru_idx) = layer.pick_lru_victim() else {
-            return Ok(None);
-        };
-        let gpu_slot = layer.n_hot + lru_idx;
-        let prev_eid = layer.lru_owner_eid[lru_idx];
-        if prev_eid >= 0 {
-            let prev_u = prev_eid as usize;
-            if let Some(prev_cidx) = layer.cold_expert_ids.iter().position(|&id| id == prev_u) {
-                layer.slot_map_host[prev_u] = -((prev_cidx as i32) + 1);
-            }
-        }
-
-        let off = cold_idx * layer.layout.slab_bytes;
-        let is_pinned = layer.cold_slabs.is_pinned();
-        let slab_slice = &mut layer.cold_slabs.as_mut_slice()[off..off + layer.layout.slab_bytes];
-        let pin_bounce = if is_pinned {
-            None
-        } else {
-            Some(HostMutPtr::from_mut_slice(self.h_pin_bounce.as_mut_slice()))
-        };
-        let xfer = Exl3SlabTransferArgs {
-            host_slab: HostMutPtr::from_mut_slice(slab_slice),
-            host_pin_bounce: pin_bounce,
-            gpu_bounce: DeviceMutPtr::from_buf(&self.d_gpu_bounce),
-            bank: layer.gpu.mut_ptrs(),
-            sizes: layer.gpu.sizes(),
-            slot: gpu_slot as i32,
-        }
-        .to_desc();
-        ops_exl3::stage_slab_h2d(&xfer, stream)?;
-
-        self.lru_tick = self.lru_tick.wrapping_add(1);
-        layer.lru_owner_eid[lru_idx] = eid as i32;
-        layer.lru_last_tick[lru_idx] = self.lru_tick;
-        layer.slot_map_host[eid] = gpu_slot as i32;
-        layer
-            .d_slot_map
-            .copy_from_host_slice(&layer.slot_map_host, stream)?;
-        // Synchronize before returning so the shared `h_pin_bounce` / `d_gpu_bounce` staging
-        // buffers and pageable `slot_map_host` are never overwritten by a subsequent promotion
-        // while DMA is still in flight.
-        ops_mem::stream_sync(stream)?;
-        Ok(Some(gpu_slot as i32))
-    }
-
-    /// Drains the GPU-Doorbell seen ring (strictly when disarmed!) and applies Strata EMA promotions.
-    pub(super) fn drain_strata_and_promote(&mut self, stream: OnecatStream) -> Result<()> {
-        if self.doorbell_armed {
-            return Ok(());
-        }
-        let st = self.doorbell.poll_status()?;
-        if st.fault != 0 {
-            warn!(
-                rank = self.rank,
-                fault = st.fault,
-                fault_layer = st.fault_layer,
-                fault_turn = st.fault_turn,
-                "EXL3 GPU-doorbell reported a fault"
-            );
-        }
-        if st.seen_round_seq == self.last_seen_round {
-            return Ok(());
-        }
-        let mut buf = [0i32; 144];
-        let mut seq = self.last_seen_round.wrapping_add(1);
-        let max_drain = 8u32;
-        let mut drained = 0u32;
-        while drained < max_drain {
-            self.strata_round = self.strata_round.wrapping_add(1);
-            for layer in &mut self.layers {
-                for v in &mut layer.ema_hits {
-                    *v *= EXL3_STRATA_EMA_DECAY;
-                }
-                if let Ok((n_seen, _)) =
-                    self.doorbell
-                        .copy_seen(seq, layer.global_layer_id as i32, &mut buf)
-                {
-                    for &eid in &buf[..n_seen] {
-                        if eid >= 0 && (eid as usize) < layer.ema_hits.len() {
-                            layer.ema_hits[eid as usize] += 1.0;
-                        }
-                    }
-                }
-            }
-            drained += 1;
-            if seq == st.seen_round_seq {
-                break;
-            }
-            seq = seq.wrapping_add(1);
-        }
-        self.last_seen_round = st.seen_round_seq;
-
-        // Hysteresis-gated promotion: at most 1 expert per layer every 64 rounds.
-        let mut promotions: Vec<(usize, usize, usize)> = Vec::new();
-        for (li, layer) in self.layers.iter().enumerate() {
-            if layer.n_lru == 0
-                || self.strata_round.saturating_sub(layer.last_swap_round)
-                    < EXL3_STRATA_HYSTERESIS_ROUNDS
-            {
-                continue;
-            }
-            let mut best_cold: Option<(f32, usize, usize)> = None;
-            for (cidx, &eid) in layer.cold_expert_ids.iter().enumerate() {
-                if layer.slot_map_host[eid] < 0 {
-                    let score = layer.ema_hits[eid];
-                    if score > 2.5 && best_cold.is_none_or(|(bs, _, _)| score > bs) {
-                        best_cold = Some((score, eid, cidx));
-                    }
-                }
-            }
-            if let Some((_, eid, cidx)) = best_cold {
-                promotions.push((li, eid, cidx));
-            }
-        }
-        // Cap promotions per step to avoid bursty H2D stalls across all 40 layers at once.
-        for (li, eid, cidx) in promotions.into_iter().take(4) {
-            let _ = self.promote_cold_into_lru(li, eid, cidx, stream)?;
-            self.layers[li].last_swap_round = self.strata_round;
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -788,13 +674,12 @@ mod tests {
         let mut all = Vec::new();
         for r in 0..4 {
             let (nth, dth, ids) = resolve_zen4_cpu_pinning(r, 4, 16);
-            let expected = if r < 2 { 4 } else { 2 };
-            assert_eq!(nth, expected);
-            assert_eq!(dth, expected);
-            assert_eq!(ids.len(), expected);
+            assert_eq!(nth, 4);
+            assert_eq!(dth, if r < 2 { 4 } else { 2 });
+            assert_eq!(ids.len(), 4);
             all.extend(ids);
         }
         all.sort_unstable();
-        assert_eq!(all, vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(all, (0..16).collect::<Vec<i32>>());
     }
 }

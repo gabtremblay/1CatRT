@@ -91,39 +91,34 @@ pub(super) fn validate_or_reject_restricted_partition(
 ) -> Option<onecat_ops::SmPartition> {
     let mp = part?;
     match mp.info() {
-        Ok(info) if validate_restricted_partition_sm_floor(captured_sm_floor, info.granted_sms) => {
+        Ok(i) if validate_restricted_partition_sm_floor(captured_sm_floor, i.granted_sms) => {
             info!(
                 rank,
                 captured_sm_floor,
-                granted_sms = info.granted_sms,
-                total_sms = info.total_sms,
-                "validated Main Decode complementary Green Context partition against captured graph SM floor"
+                granted = i.granted_sms,
+                total = i.total_sms,
+                "validated Main Decode Green Context partition"
             );
             Some(mp)
         }
-        Ok(info) => {
+        Ok(i) => {
             let reason = if captured_sm_floor <= 0 {
-                "graphs captured without restricted SM floor (ineligible for restricted replay)"
+                "no restricted SM floor"
             } else {
                 "granted_sms < captured_sm_floor"
             };
             warn!(
                 rank,
                 captured_sm_floor,
-                granted_sms = info.granted_sms,
-                total_sms = info.total_sms,
+                granted = i.granted_sms,
+                total = i.total_sms,
                 reason,
-                "rejecting restricted replay partition (keeping primary stream)"
+                "rejecting restricted replay partition"
             );
             None
         }
         Err(e) => {
-            warn!(
-                rank,
-                captured_sm_floor,
-                error = %e,
-                "rejecting restricted replay partition: failed to query partition info (keeping primary stream)"
-            );
+            warn!(rank, captured_sm_floor, error = %e, "rejecting restricted replay partition: info query failed");
             None
         }
     }
@@ -306,21 +301,6 @@ pub(super) fn capture_mtp_bucket_lockstep(
         },
         |r| r.forward_mtp_draft_prepared(sess, comm, b, stream),
     );
-    let verify_res = capture_mtp_phase(
-        runner,
-        graph_cache,
-        bar,
-        abort,
-        spec_graph_key(MTP_VERIFY_GRAPH_BASE, b, k, max_k) | graph_key_bit,
-        stream,
-        |r| {
-            r.prepare_mtp_verify_capture(sess, b, stream)?;
-            r.forward_mtp_verify_prepared(sess, comm, b, stream)?;
-            stream_sync(stream)?;
-            Ok(())
-        },
-        |r| r.forward_mtp_verify_prepared(sess, comm, b, stream),
-    );
     let sync_res = capture_mtp_phase(
         runner,
         graph_cache,
@@ -336,6 +316,28 @@ pub(super) fn capture_mtp_bucket_lockstep(
         },
         |r| r.forward_mtp_sync_prepared(sess, comm, b, stream),
     );
+    let skip_verify = runner
+        .max_decode_graph_batch()
+        .is_some_and(|cap| b * (k + 1) > cap);
+    let verify_res = if skip_verify {
+        Ok(())
+    } else {
+        capture_mtp_phase(
+            runner,
+            graph_cache,
+            bar,
+            abort,
+            spec_graph_key(MTP_VERIFY_GRAPH_BASE, b, k, max_k) | graph_key_bit,
+            stream,
+            |r| {
+                r.prepare_mtp_verify_capture(sess, b, stream)?;
+                r.forward_mtp_verify_prepared(sess, comm, b, stream)?;
+                stream_sync(stream)?;
+                Ok(())
+            },
+            |r| r.forward_mtp_verify_prepared(sess, comm, b, stream),
+        )
+    };
     runner.set_mtp_capture_width(max_k);
 
     let aborted = ctx.mtp_graph_abort.load(Ordering::Acquire);
@@ -348,26 +350,27 @@ pub(super) fn capture_mtp_bucket_lockstep(
     if let Err(e) = draft_res.and(verify_res).and(sync_res) {
         if strict_fail {
             bail!(
-                "MTP CUDA Graph capture failed for B={bucket} k={k} on rank {}: {e}",
+                "MTP CUDA Graph capture failed for B={bucket} k={k} rank {}: {e}",
                 ctx.rank
             );
         }
-        warn!(
-            rank = ctx.rank,
-            bucket,
-            k,
-            error = %e,
-            "MTP CUDA Graph capture failed for tier; skipping tier"
-        );
+        warn!(rank = ctx.rank, bucket, k, error = %e, "MTP graph capture failed; skipping");
         return Ok(false);
     }
     if aborted {
         if strict_fail {
             bail!(
-                "MTP CUDA Graph capture aborted on peer rank for B={bucket} k={k} (rank {})",
+                "MTP CUDA Graph capture aborted on peer B={bucket} k={k} rank {}",
                 ctx.rank
             );
         }
+        return Ok(false);
+    }
+    if skip_verify {
+        info!(
+            rank = ctx.rank,
+            bucket, k, "MTP draft+sync graphed; verify eager dual-lane"
+        );
         return Ok(false);
     }
     Ok(true)
@@ -533,24 +536,19 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         }
     }
     let stream = ctx.sess.compute_stream();
-    // When Same-GPU Mini-PD is enabled, captured decode graphs replay on the complementary
-    // Green Context (`decode_reserved_sms`). Advertise that SM cap before capture so every
-    // cooperative-barrier kernel (QSA CoopMerge, NVLink fused collectives) sizes its grid
-    // to stay 100% co-resident and deadlock-free on the complementary partition.
-    let exec_sm_cap = if ctx.plan.prefill_lane.enabled {
-        ctx.plan.prefill_lane.decode_reserved_sms()
+    let pl = &ctx.plan.prefill_lane;
+    let exec_sm_cap = if pl.enabled {
+        pl.decode_reserved_sms()
     } else {
         0
     };
     ctx.sess.set_exec_sm_cap(exec_sm_cap)?;
     rank_worker_warmup::warmup(ctx, runner.as_mut(), stream)?;
 
-    // 1. Priority Eager capture ONLY [1, 2, 4] at boot; larger buckets capture lazily on first use.
-    let before_graph = query_used_vram(ctx.sess.device_id());
-    let t_graph = Instant::now();
-    let mut captured_buckets = Vec::new();
-    let mut captured_decode_buckets = HashSet::new();
-    let mut failed_decode_buckets = HashSet::new();
+    // 1. Priority Eager capture ONLY [1, 2, 4] at boot; larger buckets capture lazily.
+    let (before_graph, t_graph) = (query_used_vram(ctx.sess.device_id()), Instant::now());
+    let (mut captured_buckets, mut captured_decode_buckets, mut failed_decode_buckets) =
+        (Vec::new(), HashSet::new(), HashSet::new());
     let decode_graph_cap = runner.max_decode_graph_batch().unwrap_or(usize::MAX);
     let capped_graph_buckets: Vec<usize> = ctx
         .plan
@@ -643,7 +641,11 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
                     ok_ks.push(k);
                 } else {
                     failed_mtp_tiers.insert((bucket, k));
-                    if k == primary_k {
+                    let draft_ok =
+                        graph_cache.has(spec_graph_key(MTP_DRAFT_GRAPH_BASE, bucket, k, max_k));
+                    if draft_ok {
+                        ok_ks.push(k);
+                    } else if k == primary_k {
                         mtp_aborted = true;
                         break;
                     }

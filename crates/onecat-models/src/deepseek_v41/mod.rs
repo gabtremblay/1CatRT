@@ -27,6 +27,7 @@ mod exl3_bank;
 mod exl3_loader;
 mod exl3_moe;
 mod exl3_prefill;
+mod exl3_strata;
 mod forward;
 mod init;
 mod mla;
@@ -231,6 +232,7 @@ pub struct DeepseekV41Rank {
     last_verify_state_slots: Vec<i32>,
     spec_capture_k: usize,
     spec_max_steps: usize,
+    yoco_skip_post_kv: bool,
 }
 
 impl DeepseekV41Rank {

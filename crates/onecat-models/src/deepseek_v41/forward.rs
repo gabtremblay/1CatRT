@@ -16,7 +16,48 @@ use onecat_ops::{
 use crate::{ForwardOutcome, GraphCaptureDims, LayerCancelPacer, StepCancelContext, StepInput};
 
 use super::DeepseekV41Rank;
-use super::types::DSV41_RMS_EPS;
+use super::types::{DSV41_CAND_SOURCE_LAYER, DSV41_CAND_TOPK_BLOCKS, DSV41_RMS_EPS};
+
+/// Resolves the YOCO Layer-20 prefill tail length for single-sequence EXL3 prefill steps.
+/// Layers 21..39 never write compressed KV (Layer 20 is the last KV source) and only
+/// maintain 128-token sliding windows + final-layer logits.
+/// - Intermediate bulk chunks (`logit_token_indices == Some(&[])`): keeps `min(256, cfg_tail)`
+///   tokens (>= 2x sliding window) when `num_tokens >= 2 * tail` so `win_ring_caches[21..39]`
+///   and DSpark aux capture remain exact for any subsequent chunk.
+/// - Final prefill chunks (all `logit_token_indices` within the last `cfg_tail` tokens): keeps
+///   `cfg_tail` (default 512, matching ReVolta `LAST_ROWS=512`) when `num_tokens >= 2 * cfg_tail`.
+pub(super) fn resolve_yoco_l20_tail_rows(
+    num_tokens: i32,
+    num_seqs: i32,
+    max_q_len: i32,
+    logit_token_indices: Option<&[i32]>,
+    cfg_tail_rows: usize,
+) -> Option<usize> {
+    if cfg_tail_rows == 0 || num_seqs != 1 || max_q_len <= 16 || num_tokens <= 0 {
+        return None;
+    }
+    let n = num_tokens as usize;
+    let indices = logit_token_indices?;
+    if indices.is_empty() {
+        let bulk_tail = cfg_tail_rows.clamp(128, 256);
+        return (n >= 2 * bulk_tail).then_some(bulk_tail);
+    }
+    if n < 2 * cfg_tail_rows {
+        return None;
+    }
+    let tail_start = n - cfg_tail_rows;
+    indices
+        .iter()
+        .all(|&idx| idx >= 0 && (idx as usize) >= tail_start)
+        .then_some(cfg_tail_rows)
+}
+
+fn configured_yoco_tail_rows() -> usize {
+    std::env::var("ONECAT_EXL3_YOCO_TAIL_ROWS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(super::exl3_bank::EXL3_YOCO_TAIL_ROWS)
+}
 
 impl DeepseekV41Rank {
     /// Warms up Stage 3's 1-hop (TP4) or 2-hop dual-island (TP8) NVLink P2P-LL top1x handle
@@ -189,6 +230,59 @@ impl DeepseekV41Rank {
         }
     }
 
+    /// Compacts single-sequence prefill activations and metadata to the trailing `tail_rows`
+    /// tokens right after Layer 20 (the last compressed-KV source) so Layers 21..39 run only
+    /// on the YOCO tail (`tail_start >= tail_rows` guarantees non-overlapping D2D copies).
+    fn compact_yoco_tail_after_l20(
+        &mut self,
+        num_tokens: usize,
+        tail_rows: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let tail_start = num_tokens - tail_rows;
+        debug_assert!(tail_start >= tail_rows);
+        let shift_buf = |buf: &onecat_ops::DeviceBuffer, row_bytes: usize| -> Result<()> {
+            let copy_bytes = tail_rows * row_bytes;
+            let src_off = tail_start * row_bytes;
+            if copy_bytes > 0 && src_off + copy_bytes <= buf.len() {
+                onecat_ops::mem::memcpy_d2d_async(
+                    DeviceMutPtr::from_buf(buf),
+                    DevicePtr::from_buf_offset(buf, src_off),
+                    copy_bytes,
+                    stream,
+                )?;
+            }
+            Ok(())
+        };
+        shift_buf(
+            &self.d_hidden_fp32,
+            (self.hc_count as usize) * (self.hidden_size as usize) * 4,
+        )?;
+        shift_buf(&self.d_pre_a, 4 * 4)?;
+        shift_buf(&self.d_idx_topk, (self.idx_topk as usize) * 4)?;
+        shift_buf(&self.d_cand_blocks, (DSV41_CAND_TOPK_BLOCKS as usize) * 4)?;
+        shift_buf(&self.step_io.d_positions, 4)?;
+        shift_buf(&self.step_io.d_token_to_seq, 4)?;
+        let q_loc = [0i32, tail_rows as i32];
+        self.step_io
+            .d_query_start_loc
+            .copy_from_host_slice(&q_loc, stream)?;
+        if let Some(dspark) = &mut self.dspark
+            && dspark.aux_capture_count > 0
+            && !dspark.aux_capture_direct
+        {
+            let cnt = dspark.aux_capture_count as usize;
+            let shift = tail_start as i32;
+            for v in &mut dspark.h_aux_src_idx[..cnt] {
+                *v = (*v - shift).max(0);
+            }
+            dspark
+                .d_aux_src_idx
+                .copy_from_host_slice(&dspark.h_aux_src_idx[..cnt], stream)?;
+        }
+        Ok(())
+    }
+
     /// Executes a contiguous local layer range `[start_li..end_li)` with optional stage ingress
     /// and egress, enabling zero-stall Engram split-graph capture on multi-Engram PP stages.
     #[allow(clippy::too_many_arguments)]
@@ -216,10 +310,43 @@ impl DeepseekV41Rank {
         let single_stage = self.is_first_stage() && self.is_last_stage();
         let mut pacer = LayerCancelPacer::new(single_stage.then_some(cancel).flatten(), num_tokens);
         let softmax_scale = 1.0f32 / (self.head_dim as f32).sqrt();
-        let hidden_elems = (num_tokens as usize) * (self.hidden_size as usize);
+        let mut cur_num_tokens = num_tokens;
+        let mut cur_max_q_len = max_q_len;
+        let mut cur_hidden_elems = (num_tokens as usize) * (self.hidden_size as usize);
         let hidden_fp32_bytes =
             (num_tokens as usize) * (self.hc_count as usize) * (self.hidden_size as usize) * 4;
         let pre_bytes = (num_tokens as usize) * 4 * 4;
+        let num_layers = self.layers.len();
+        let end_clamped = end_li.min(num_layers);
+        let yoco_skip_post_kv = std::mem::take(&mut self.yoco_skip_post_kv)
+            && single_stage
+            && self.exl3_bank.is_some()
+            && !self.verify_save_c2
+            && start_li == 0
+            && end_clamped == num_layers
+            && num_seqs == 1
+            && max_q_len > 16
+            && logit_token_indices == Some(&[])
+            && configured_yoco_tail_rows() > 0;
+        let yoco_l20_tail = if !yoco_skip_post_kv
+            && single_stage
+            && self.exl3_bank.is_some()
+            && !self.verify_save_c2
+            && start_li == 0
+            && end_clamped == num_layers
+        {
+            resolve_yoco_l20_tail_rows(
+                num_tokens,
+                num_seqs,
+                max_q_len,
+                logit_token_indices,
+                configured_yoco_tail_rows(),
+            )
+        } else {
+            None
+        };
+        let mut shifted_logit_indices: Option<Vec<i32>> = None;
+        let mut yoco_skipped_post_kv = false;
 
         // 1. Stage ingress: Stage 0 embeds into FP32 4-stream mHC + pre=[1,0,0,0];
         //    Stages > 0 unpack upstream PP transfer + ingest mirrored KV/index rows.
@@ -287,10 +414,9 @@ impl DeepseekV41Rank {
         let mut final_collapsed = false;
         let mut precompact_valid_ratio = -1i32;
         let mut mode_a_compacted = false;
-        let num_layers = self.layers.len();
-        let end_clamped = end_li.min(num_layers);
         for li in start_li..end_clamped {
             let layer = &self.layers[li];
+            let layer_global_id = layer.global_id;
             if pacer.before_layer(li)? {
                 for ch in &self.engram_channels {
                     if let Ok(mut guard) = ch.pending.lock() {
@@ -302,11 +428,11 @@ impl DeepseekV41Rank {
             // ---- Optional Engram Residual Gate (layers 1 & 14, BEFORE mHC) ----
             if let Some(engram) = &layer.engram {
                 debug_assert!(!attn_mhc_precomputed);
-                self.run_engram(sess, comm, engram, num_tokens, stream)?;
+                self.run_engram(sess, comm, engram, cur_num_tokens, stream)?;
             }
 
             // ---- Optional DSpark5 Target Aux Feature Capture (BEFORE layers 37, 38, 39) ----
-            if (37..=39).contains(&layer.global_id)
+            if (37..=39).contains(&layer_global_id)
                 && let Some(dspark) = &self.dspark
                 && dspark.aux_capture_count > 0
             {
@@ -320,7 +446,7 @@ impl DeepseekV41Rank {
                     src_idx,
                     DeviceMutPtr::from_buf(&dspark.d_aux_cat),
                     dspark.aux_capture_count,
-                    (layer.global_id - 37) as i32,
+                    (layer_global_id - 37) as i32,
                     self.hidden_size,
                     stream,
                 )?;
@@ -331,7 +457,7 @@ impl DeepseekV41Rank {
                 self.run_mhc_mixes(
                     &layer.hc_attn,
                     DeviceMutPtr::from_buf(&self.d_pre_b),
-                    num_tokens,
+                    cur_num_tokens,
                     stream,
                 )?;
                 ops_mhc::hc_collapse_norm_fp16(
@@ -340,7 +466,7 @@ impl DeepseekV41Rank {
                         pre_fp32: DevicePtr::from_buf(&self.d_pre_a).as_typed_ptr::<f32>(),
                         norm_w_fp16: layer.attn_norm.as_ptr(),
                         out_fp16: self.d_block_in.as_mut_ptr(),
-                        num_tokens,
+                        num_tokens: cur_num_tokens,
                         hidden_size: self.hidden_size,
                         eps: DSV41_RMS_EPS,
                         ..Default::default()
@@ -350,24 +476,34 @@ impl DeepseekV41Rank {
             }
 
             // ---- MLA Attention (Q/KV + Compressor + Indexer + Window Ring/DCP INT8 Attn + wo_a/wo_b) ----
-            let fuse_ll_ar_mhc = self.can_fuse_ll_ar_mhc(comm, num_tokens);
+            let fuse_ll_ar_mhc = self.can_fuse_ll_ar_mhc(comm, cur_num_tokens);
             let fused_ar_comm = fuse_ll_ar_mhc.then_some(comm).flatten();
             self.run_layer_attention(
                 sess,
                 comm,
                 layer,
                 num_seqs,
-                num_tokens,
-                max_q_len,
+                cur_num_tokens,
+                cur_max_q_len,
                 max_kv_len,
                 max_blocks_per_seq,
                 softmax_scale,
-                hidden_elems,
+                cur_hidden_elems,
                 fuse_ll_ar_mhc,
                 &mut precompact_valid_ratio,
                 &mut mode_a_compacted,
                 stream,
             )?;
+
+            // Pure-bulk YOCO early exit: Layer 20 is the last compressed-KV & candidate-block
+            // source; when >= 512 prompt tokens remain and no checkpoint save is planned, skip
+            // Layer 20 MoE and all 19 YOCO decoder layers (21..39) completely (`forward_kv_only`).
+            if yoco_skip_post_kv && layer_global_id == DSV41_CAND_SOURCE_LAYER {
+                self.pending_prefill_aux = None;
+                self.dspark_clear_aux_capture();
+                yoco_skipped_post_kv = true;
+                break;
+            }
 
             // ---- Fused Post-Attention 1-RTT LL AR + FP32 mHC Transition ----
             self.run_mhc_transition(
@@ -377,30 +513,34 @@ impl DeepseekV41Rank {
                 layer.ffn_norm,
                 &layer.hc_ffn,
                 DeviceMutPtr::from_buf(&self.d_pre_a),
-                num_tokens,
+                cur_num_tokens,
                 false,
                 super::moe::MoeDeferMode::None,
                 stream,
             )?;
 
             // ---- 384-choose-6 Volta QPN MXFP4 MoE + Async-Overlapped FP8 Shared Expert ----
-            let can_fuse_next_attn = li + 1 < end_clamped && self.layers[li + 1].engram.is_none();
+            let compact_after_this =
+                yoco_l20_tail.is_some() && layer_global_id == DSV41_CAND_SOURCE_LAYER;
+            let can_fuse_next_attn =
+                !compact_after_this && li + 1 < end_clamped && self.layers[li + 1].engram.is_none();
             let can_fuse_final = !can_fuse_next_attn
                 && li + 1 == end_clamped
                 && do_egress
                 && self.is_last_stage()
                 && fuse_ll_ar_mhc
-                && num_tokens <= 24;
+                && cur_num_tokens <= 24;
             let fuse_moe_ar = fuse_ll_ar_mhc;
-            let allow_defer_w2_sg4 = fuse_ll_ar_mhc && num_tokens <= 24;
+            let allow_defer_w2_sg4 = fuse_ll_ar_mhc && cur_num_tokens <= 24;
+            let eff_logit_indices = shifted_logit_indices.as_deref().or(logit_token_indices);
             let w2_defer = self.run_layer_moe(
                 sess,
                 comm,
                 li,
-                num_tokens,
-                hidden_elems,
+                cur_num_tokens,
+                cur_hidden_elems,
                 li + 1 == end_clamped && self.is_last_stage(),
-                logit_token_indices,
+                eff_logit_indices,
                 fuse_moe_ar,
                 allow_defer_w2_sg4,
                 stream,
@@ -416,7 +556,7 @@ impl DeepseekV41Rank {
                     next_layer.attn_norm,
                     &next_layer.hc_attn,
                     DeviceMutPtr::from_buf(&self.d_pre_b),
-                    num_tokens,
+                    cur_num_tokens,
                     true,
                     w2_defer,
                     stream,
@@ -428,7 +568,7 @@ impl DeepseekV41Rank {
                     DevicePtr::from_buf(&self.d_block_out_fp32),
                     DevicePtr::from_buf(&self.d_pre_a),
                     self.final_norm,
-                    num_tokens,
+                    cur_num_tokens,
                     w2_defer,
                     stream,
                 )?;
@@ -438,7 +578,7 @@ impl DeepseekV41Rank {
                 self.run_mhc_ll_ar_expand_only(
                     c,
                     DevicePtr::from_buf(&self.d_block_out_fp32),
-                    num_tokens,
+                    cur_num_tokens,
                     true,
                     w2_defer,
                     stream,
@@ -452,7 +592,7 @@ impl DeepseekV41Rank {
                             .as_typed_mut_ptr::<f32>(),
                         post_fp32: DevicePtr::from_buf(&self.d_post_fp32).as_typed_ptr::<f32>(),
                         comb_fp32: DevicePtr::from_buf(&self.d_comb_fp32).as_typed_ptr::<f32>(),
-                        num_tokens,
+                        num_tokens: cur_num_tokens,
                         hidden_size: self.hidden_size,
                         block_out_fp32: true,
                         ..Default::default()
@@ -461,9 +601,23 @@ impl DeepseekV41Rank {
                 )?;
                 attn_mhc_precomputed = false;
             }
+
+            if compact_after_this && let Some(tail_rows) = yoco_l20_tail {
+                let prev_tokens = cur_num_tokens as usize;
+                let tail_start = (prev_tokens - tail_rows) as i32;
+                self.compact_yoco_tail_after_l20(prev_tokens, tail_rows, stream)?;
+                if let Some(indices) = logit_token_indices {
+                    shifted_logit_indices =
+                        Some(indices.iter().map(|&idx| idx - tail_start).collect());
+                }
+                cur_num_tokens = tail_rows as i32;
+                cur_max_q_len = tail_rows as i32;
+                cur_hidden_elems = tail_rows * (self.hidden_size as usize);
+                precompact_valid_ratio = -1;
+            }
             pacer.after_layer(li, stream)?;
         }
-        if !do_egress {
+        if !do_egress || yoco_skipped_post_kv {
             return Ok(ForwardOutcome::Completed(ptr::null()));
         }
         if pacer.check_before_head(num_layers) {
@@ -477,15 +631,16 @@ impl DeepseekV41Rank {
 
         // 2. Stage egress: non-last PP stage packs boundary payload into `d_pp_send` (rank 0 sends).
         if !self.is_last_stage() {
-            self.pack_pp_egress(num_tokens, hidden_fp32_bytes, pre_bytes, stream)?;
+            self.pack_pp_egress(cur_num_tokens, hidden_fp32_bytes, pre_bytes, stream)?;
             return Ok(ForwardOutcome::Completed(ptr::null()));
         }
 
         // 3. Last PP stage: exact delayed collapse_hc(hidden, pre, norm.weight) -> lm_head.
+        let eff_logit_indices = shifted_logit_indices.as_deref().or(logit_token_indices);
         let lm_ptr = self.run_final_stage_lm_head(
             sess,
-            num_tokens,
-            logit_token_indices,
+            cur_num_tokens,
+            eff_logit_indices,
             final_collapsed,
             stream,
         )?;
@@ -506,5 +661,44 @@ impl DeepseekV41Rank {
     ) -> Result<*const c_void> {
         self.lm_head
             .gather_full_logits_range(comm, row_start, num_rows, stream)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_yoco_l20_tail_rows;
+
+    #[test]
+    fn yoco_l20_tail_selects_bulk_final_and_rejects_unsafe_cases() {
+        assert_eq!(
+            resolve_yoco_l20_tail_rows(4096, 1, 4096, Some(&[]), 512),
+            Some(256)
+        );
+        assert_eq!(
+            resolve_yoco_l20_tail_rows(1346, 1, 1346, Some(&[1345]), 512),
+            Some(512)
+        );
+        assert_eq!(
+            resolve_yoco_l20_tail_rows(1024, 1, 1024, Some(&[512, 1023]), 512),
+            Some(512)
+        );
+        // Logit index before tail_start or multi-seq or small chunk -> no compaction
+        assert_eq!(
+            resolve_yoco_l20_tail_rows(1024, 1, 1024, Some(&[511, 1023]), 512),
+            None
+        );
+        assert_eq!(
+            resolve_yoco_l20_tail_rows(2048, 2, 1024, Some(&[2047]), 512),
+            None
+        );
+        assert_eq!(
+            resolve_yoco_l20_tail_rows(1023, 1, 1023, Some(&[1022]), 512),
+            None
+        );
+        assert_eq!(
+            resolve_yoco_l20_tail_rows(4096, 1, 4096, Some(&[4095]), 0),
+            None
+        );
+        assert_eq!(resolve_yoco_l20_tail_rows(4096, 1, 4096, None, 512), None);
     }
 }

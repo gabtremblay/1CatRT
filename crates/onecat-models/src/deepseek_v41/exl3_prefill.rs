@@ -84,9 +84,11 @@ impl DeepseekV41Rank {
         }
 
         let cpu_has_bf16 = ops_exl3::cpu_has_avx512_bf16();
+        let mut expert_counts: Vec<(usize, usize)> = Vec::with_capacity(by_expert.len());
         let mut gpu_hot_small: Vec<(i32, Vec<i64>, Vec<f32>)> = Vec::new();
         let mut gpu_hot_large: Vec<(i32, Vec<i64>, Vec<f32>)> = Vec::new();
         let mut cold_all: Vec<(usize, Vec<i64>, Vec<f32>)> = Vec::new();
+        let layer_is_pinned = bank.layers[local_layer].cold_slabs.is_pinned();
         {
             let layer = &bank.layers[local_layer];
             let mut eids: Vec<usize> = by_expert.keys().copied().collect();
@@ -95,6 +97,7 @@ impl DeepseekV41Rank {
                 let Some((toks, rws)) = by_expert.remove(&eid) else {
                     continue;
                 };
+                expert_counts.push((eid, toks.len()));
                 let s = layer.slot_map_host[eid];
                 if s >= 0 {
                     if toks.len() <= EXL3_PREFILL_SMALL_GEMV_MAX_M {
@@ -109,13 +112,19 @@ impl DeepseekV41Rank {
         }
 
         // Sort cold experts ascending by token count: offload lightest cold experts to Zen 4
-        // AVX-512 BF16 (65% for short C=1 prompts n<=256; 44% equilibrium for large prefills
-        // so CPU finishes right alongside GPU hot+cold with ~0 ms stall).
+        // AVX-512 BF16 (4 threads per rank). Pinned layers stream at ~6.3 GiB/s direct PCIe DMA
+        // (zero bounce memcpy) so GPU absorbs ~58% of cold experts; pageable layers stay balanced.
         cold_all.sort_unstable_by_key(|(_, toks, _)| toks.len());
         let (cpu_pct, cpu_min, cpu_max) = if n <= 256 {
-            (65, 16, 128)
+            (60, 16, 128)
+        } else if layer_is_pinned {
+            (
+                ((bank.prefill_cpu_frac * 100.0) as usize).clamp(32, 54),
+                16,
+                112,
+            )
         } else {
-            (44, 16, 96)
+            (48, 16, 112)
         };
         let cpu_cap = (cold_all.len() * cpu_pct / 100).clamp(cpu_min, cpu_max);
         let mut gpu_cold_small: Vec<(usize, Vec<i64>, Vec<f32>)> = Vec::new();
@@ -293,7 +302,18 @@ impl DeepseekV41Rank {
         }
 
         if has_cpu_cold {
-            let _cpu_ms = bank.cpu_pool.wait()?;
+            let t_wait = std::time::Instant::now();
+            let cpu_ms = bank.cpu_pool.wait()?;
+            let wait_ms = t_wait.elapsed().as_secs_f64() * 1000.0;
+            if layer_is_pinned && n > 256 && cpu_ms > 1.0 {
+                // Auto-balance CPU/GPU cold split: if CPU stalled past GPU queue by >2ms, trim
+                // CPU share; if CPU finished before GPU enqueue with zero wait, gently raise it.
+                if wait_ms > 2.0 {
+                    bank.prefill_cpu_frac = (bank.prefill_cpu_frac - 0.02).clamp(0.32, 0.54);
+                } else if wait_ms < 0.2 {
+                    bank.prefill_cpu_frac = (bank.prefill_cpu_frac + 0.01).clamp(0.32, 0.54);
+                }
+            }
             ops_mem::memcpy_h2d_slice_async(
                 DeviceMutPtr::from_buf(&bank.d_cpu_out_fp32),
                 &bank.h_cpu_out_fp32.as_slice()[..n * h],
@@ -306,6 +326,9 @@ impl DeepseekV41Rank {
                 stream,
             )?;
         }
+        // Record prefill heat and pre-warm top domain-cold prompt experts into VRAM so decode
+        // immediately starts warm on code/reasoning/domain shifts.
+        bank.record_prefill_and_prewarm(local_layer, &expert_counts, n, stream)?;
         Ok(())
     }
 

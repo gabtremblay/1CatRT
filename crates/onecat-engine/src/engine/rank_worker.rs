@@ -588,7 +588,7 @@ fn execute_rank_step(
             replay_decode_graph(ctx, st, &step.input, bucket, graph_key, stream)?;
         }
         None => {
-            prepare_step_lockstep(ctx, st, &step.input, stream)?;
+            prepare_step_lockstep(ctx, st, step, stream)?;
             if let Some((src, dst, rows)) = step.split_save {
                 st.runner
                     .plan_split_save([src, dst], rows, &step.input, stream)?;

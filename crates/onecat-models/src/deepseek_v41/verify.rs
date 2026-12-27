@@ -48,6 +48,7 @@ impl DeepseekV41Rank {
             return Ok(());
         }
         let slot_bytes = 2 * 512 * 4;
+        let ring_slot_bytes = (DSV41_WIN_RING_LEN as usize) * 512 * 2;
         for &slot in slots {
             if slot < 0 || slot >= self.dummy_state_slot {
                 continue;
@@ -61,6 +62,19 @@ impl DeepseekV41Rank {
                         slot_bytes,
                         stream,
                     )?;
+                }
+            }
+            if self.exl3_bank.is_some() {
+                let ring_off = (slot as usize) * ring_slot_bytes;
+                for ring in &self.win_ring_caches {
+                    if ring_off + ring_slot_bytes <= ring.len() {
+                        ops_mem::memset_async(
+                            DeviceMutPtr::from_buf_offset(ring, ring_off),
+                            0,
+                            ring_slot_bytes,
+                            stream,
+                        )?;
+                    }
                 }
             }
             self.clear_dspark_ctx_ring_slot(slot, stream)?;

@@ -370,6 +370,9 @@ impl ModelRunner for DeepseekV41Rank {
         if !self.has_mtp() {
             return 0;
         }
+        // Keep all active streams eligible for mtp_slot allocation so C=4/C=8 never split
+        // into alternating MtpRound + Standard halves; `spec_capture_widths_for_bucket`
+        // restricts EXL3 speculation to B <= ONECAT_EXL3_SPEC_MAX_BATCH (default 2).
         DSPARK_MAX_DRAFT_BATCH.min(self.step_io.max_batch)
     }
 
@@ -379,11 +382,38 @@ impl ModelRunner for DeepseekV41Rank {
             .map(|b| b.doorbell_max_tokens.max(1) as usize)
     }
 
+    fn spec_capture_widths(&self) -> Vec<usize> {
+        let max_k = self.mtp_steps();
+        if max_k == 0 {
+            return Vec::new();
+        }
+        if self.dspark.is_some() && self.exl3_bank.is_some() {
+            // Capture all discrete draft widths (max_k..=1) so DSpark draft/sync graphs cover
+            // Dual-Lane K=3..5 AND full zero-sync GPU-doorbell verify graphs cover B=1 K=1..2.
+            (1..=max_k).rev().collect()
+        } else {
+            vec![max_k]
+        }
+    }
+
     fn spec_capture_widths_for_bucket(&self, bucket_size: usize) -> Vec<usize> {
         let base = self.spec_capture_widths();
         let Some(bank) = self.exl3_bank.as_ref() else {
             return base;
         };
+        if self.dspark.is_some() {
+            // Restrict EXL3 DSpark speculation to low-concurrency B <= 2 (C=1/C=2 sweet spot);
+            // higher concurrency (C=4/C=8) runs unified Dual-Lane decode (~70-100 tok/s agg).
+            let spec_max_b = std::env::var("ONECAT_EXL3_SPEC_MAX_BATCH")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(2);
+            if bucket_size <= spec_max_b {
+                return base;
+            }
+            return Vec::new();
+        }
         let cap = bank.doorbell_max_tokens.max(1) as usize;
         base.into_iter()
             .filter(|&k| bucket_size.saturating_mul(k + 1) <= cap)
@@ -514,6 +544,10 @@ impl ModelRunner for DeepseekV41Rank {
                 stream,
             )
         }
+    }
+
+    fn set_yoco_skip_post_kv(&mut self, skip: bool) {
+        self.yoco_skip_post_kv = skip;
     }
 
     fn mtp_prefill_sync(

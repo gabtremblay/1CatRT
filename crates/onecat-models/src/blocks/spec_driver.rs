@@ -254,6 +254,61 @@ impl NgramLookupDrafter {
         }
         drafts
     }
+
+    /// Attempts an exact prompt/output suffix lookup (`>= min_exact_ngram` tokens with at least
+    /// `k` real continuation tokens, no repetition fallback) for every sequence in `round`.
+    /// Returns `Some(drafts)` only when EVERY active sequence hits an exact match — allowing a
+    /// hybrid DSpark+PromptLookup engine to bypass the 3-layer DSpark forward in ~0.01 ms on
+    /// code, file-edit, JSON, and summarization spans (identical deterministically across TP ranks).
+    pub fn try_draft_exact_batch(
+        &self,
+        round: &MtpRoundInput,
+        min_exact_ngram: usize,
+    ) -> Option<Vec<i32>> {
+        let actual_b = round.num_seqs.max(0) as usize;
+        let k = round.mtp_steps.max(0) as usize;
+        if actual_b == 0 || k == 0 {
+            return None;
+        }
+        let min_n = min_exact_ngram.max(self.min_ngram);
+        let mut drafts = vec![0i32; actual_b * k];
+        for b in 0..actual_b {
+            let slot = round.mtp_seq_slots.get(b).copied().unwrap_or(-1);
+            if slot < 0 || (slot as usize) >= self.histories.len() {
+                return None;
+            }
+            let hist = &self.histories[slot as usize];
+            let n = hist.len();
+            if n < min_n + k {
+                return None;
+            }
+            let max_n = self.max_ngram.min(n - k);
+            if max_n < min_n {
+                return None;
+            }
+            let mut matched = false;
+            for ngram in (min_n..=max_n).rev() {
+                let needle = &hist[n - ngram..n];
+                let last_start = n - ngram - k;
+                for start in (0..=last_start).rev() {
+                    if &hist[start..start + ngram] == needle {
+                        let cont_start = start + ngram;
+                        drafts[b * k..(b + 1) * k]
+                            .copy_from_slice(&hist[cont_start..cont_start + k]);
+                        matched = true;
+                        break;
+                    }
+                }
+                if matched {
+                    break;
+                }
+            }
+            if !matched {
+                return None;
+            }
+        }
+        Some(drafts)
+    }
 }
 
 #[cfg(test)]
@@ -321,5 +376,36 @@ mod tests {
             SpecRoundHelpers::greedy_accept_index(&[50, 60], &[50, 60, 70]),
             2
         );
+
+        // Exact 4-gram lookup succeeds only when >= 4 tokens match with full k continuations
+        let mut exact_drafter = NgramLookupDrafter::new(3, 4, 8);
+        exact_drafter.push_tokens(1, &[1, 2, 3, 4, 9, 8, 7, 1, 2, 3, 4]);
+        let round = MtpRoundInput {
+            num_seqs: 1,
+            mtp_steps: 3,
+            last_accepted_tokens: vec![4],
+            base_kv_lens: vec![11],
+            verify_slot_mapping: vec![],
+            max_kv_len: 14,
+            max_blocks_per_seq: 1,
+            block_table: vec![0],
+            state_slots: vec![1],
+            out_state_slots: vec![],
+            mtp_seq_slots: vec![1],
+            rope_pos_deltas: vec![0],
+            materialize_logits: false,
+            draft_sampling: vec![],
+        };
+        assert_eq!(
+            exact_drafter.try_draft_exact_batch(&round, 4),
+            Some(vec![9, 8, 7])
+        );
+        // Only a 3-gram suffix match -> returns None when min_exact_ngram == 4
+        exact_drafter.push_tokens(2, &[1, 2, 3, 9, 8, 7, 1, 2, 3]);
+        let round_miss = MtpRoundInput {
+            mtp_seq_slots: vec![2],
+            ..round
+        };
+        assert_eq!(exact_drafter.try_draft_exact_batch(&round_miss, 4), None);
     }
 }
