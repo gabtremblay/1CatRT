@@ -24,6 +24,7 @@ use crate::pack_dsv41::{
     DsparkPackOptions, Dsv41PackOptions, compute_stage_layer_range, pack_deepseek_v41_dspark,
     resolve_pp_partition,
 };
+use crate::pack_dsv41_dspark_exl3::{has_embedded_exl3_dspark, pack_deepseek_v41_dspark_exl3};
 use crate::pack_dsv41_layers::{
     PreparedRepEntry, PreparedShardedEntry, emit_rep_bytes, emit_rep_fp16, finalize_and_verify,
     prepare_rep_fp16_entry, prepare_rep_fp32_entry, write_sharded_entries_parallel,
@@ -48,7 +49,7 @@ pub fn is_exl3_checkpoint(cfg_root: &Value) -> bool {
         .is_some_and(|m| m.eq_ignore_ascii_case("exl3"))
 }
 
-fn prepare_exl3_rep_fp8_linear(
+pub(crate) fn prepare_exl3_rep_fp8_linear(
     store: &RawSafetensorsStore,
     hf_prefix: &str,
     canon_prefix: &str,
@@ -138,7 +139,7 @@ fn shard_fp8_block32_pair(
     ])
 }
 
-fn prepare_exl3_sharded_fp8_linear(
+pub(crate) fn prepare_exl3_sharded_fp8_linear(
     store: &RawSafetensorsStore,
     hf_prefix: &str,
     canon_prefix: &str,
@@ -162,28 +163,29 @@ fn prepare_exl3_sharded_fp8_linear(
     )
 }
 
-fn prepare_exl3_wo_a_sharded(
+pub(crate) fn prepare_exl3_wo_a_sharded(
     store: &RawSafetensorsStore,
-    lp: &str,
+    src_lp: &str,
+    dst_lp: &str,
     tp: usize,
 ) -> Result<[PreparedShardedEntry; 2]> {
-    let direct_tr = format!("{lp}.attn.wo_a.trellis");
+    let direct_tr = format!("{src_lp}.attn.wo_a.trellis");
     if store.has(&direct_tr) {
         return prepare_exl3_sharded_fp8_linear(
             store,
-            &format!("{lp}.attn.wo_a"),
-            &format!("{lp}.attn.wo_a"),
+            &format!("{src_lp}.attn.wo_a"),
+            &format!("{dst_lp}.attn.wo_a"),
             false,
             tp,
         );
     }
     // EXL3 DeepSeek-V4.1 stores grouped wo_a as 8 independent slices: `wo_a.slice.0..7`.
     let mut n_slices = 0usize;
-    while store.has(&format!("{lp}.attn.wo_a.slice.{n_slices}.trellis")) {
+    while store.has(&format!("{src_lp}.attn.wo_a.slice.{n_slices}.trellis")) {
         n_slices += 1;
     }
     if n_slices == 0 || !n_slices.is_multiple_of(tp) {
-        bail!("EXL3 '{lp}.attn.wo_a.slice.*' count={n_slices} not divisible by tp={tp}");
+        bail!("EXL3 '{src_lp}.attn.wo_a.slice.*' count={n_slices} not divisible by tp={tp}");
     }
     let slices_per_rank = n_slices / tp;
     let mut w_per_rank = Vec::with_capacity(tp);
@@ -200,7 +202,7 @@ fn prepare_exl3_wo_a_sharded(
         let mut acc_sn = 0usize;
         for s_off in 0..slices_per_rank {
             let sid = r * slices_per_rank + s_off;
-            let pref = format!("{lp}.attn.wo_a.slice.{sid}");
+            let pref = format!("{src_lp}.attn.wo_a.slice.{sid}");
             let (wf, n, k) = load_dequant_exl3_linear_f32(store, &pref)?;
             let (c, sc, sn, sk) = quantize_f32_to_fp8_block32(&wf, n, k)?;
             if rank_k == 0 {
@@ -220,14 +222,14 @@ fn prepare_exl3_wo_a_sharded(
 
     Ok([
         PreparedShardedEntry {
-            name: format!("{lp}.attn.wo_a.weight"),
+            name: format!("{dst_lp}.attn.wo_a.weight"),
             dtype: "fp8_e4m3",
             layout: "fp8_block32",
             shape: vec![rank_n as i64, rank_k as i64],
             per_rank: w_per_rank,
         },
         PreparedShardedEntry {
-            name: format!("{lp}.attn.wo_a.weight_scale_inv"),
+            name: format!("{dst_lp}.attn.wo_a.weight_scale_inv"),
             dtype: "fp32",
             layout: "fp8_block32",
             shape: vec![rank_sn as i64, rank_sk as i64],
@@ -236,12 +238,14 @@ fn prepare_exl3_wo_a_sharded(
     ])
 }
 
-fn prepare_exl3_shared_expert(
+pub(crate) fn prepare_exl3_shared_expert(
     store: &RawSafetensorsStore,
-    lp: &str,
+    src_lp: &str,
+    dst_lp: &str,
     tp: usize,
 ) -> Result<Vec<PreparedShardedEntry>> {
-    let sp = format!("{lp}.ffn.shared_experts");
+    let sp = format!("{src_lp}.ffn.shared_experts");
+    let dp = format!("{dst_lp}.ffn.shared_experts");
     let (w1_f, n1, k1) = load_dequant_exl3_linear_f32(store, &format!("{sp}.w1"))?;
     let (w3_f, n3, k3) = load_dequant_exl3_linear_f32(store, &format!("{sp}.w3"))?;
     if n1 != n3 || k1 != k3 || !n1.is_multiple_of(tp) {
@@ -267,20 +271,20 @@ fn prepare_exl3_shared_expert(
     let down = prepare_exl3_sharded_fp8_linear(
         store,
         &format!("{sp}.w2"),
-        &format!("{sp}.down_proj"),
+        &format!("{dp}.down_proj"),
         true,
         tp,
     )?;
     let mut out = Vec::with_capacity(4);
     out.push(PreparedShardedEntry {
-        name: format!("{sp}.gate_up_proj.weight"),
+        name: format!("{dp}.gate_up_proj.weight"),
         dtype: "fp8_e4m3",
         layout: "fp8_block32",
         shape: vec![(2 * inter_local) as i64, k1 as i64],
         per_rank: gu_w_ranks,
     });
     out.push(PreparedShardedEntry {
-        name: format!("{sp}.gate_up_proj.weight_scale_inv"),
+        name: format!("{dp}.gate_up_proj.weight_scale_inv"),
         dtype: "fp32",
         layout: "fp8_block32",
         shape: vec![(2 * s_local) as i64, sk1 as i64],
@@ -364,7 +368,7 @@ fn prepare_exl3_sharded_layer(
                 tp,
             )
         });
-        let h_woa = s.spawn(|| prepare_exl3_wo_a_sharded(store, lp, tp));
+        let h_woa = s.spawn(|| prepare_exl3_wo_a_sharded(store, lp, lp, tp));
         let h_wob = s.spawn(|| {
             prepare_exl3_sharded_fp8_linear(
                 store,
@@ -374,7 +378,7 @@ fn prepare_exl3_sharded_layer(
                 tp,
             )
         });
-        let h_shared = s.spawn(|| prepare_exl3_shared_expert(store, lp, tp));
+        let h_shared = s.spawn(|| prepare_exl3_shared_expert(store, lp, lp, tp));
 
         let sink_k = format!("{lp}.attn.attn_sink");
         let sink_m = store
@@ -694,22 +698,49 @@ pub fn pack_deepseek_v41_exl3_stage(
 
     let mut has_dspark = false;
     if let Some(ref dspark_src) = opts.dspark_dir {
-        let dspark_out = out_dir
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map_or_else(|| out_dir.join("dsv41_dspark"), |p| p.join("dsv41_dspark"));
+        let dspark_out = out_dir.join("dsv41_dspark");
         pack_deepseek_v41_dspark(
             dspark_src,
             &dspark_out,
             &DsparkPackOptions {
                 tp_size: tp,
-                embed_from: Some(model_dir.to_path_buf()),
+                embed_from: if pp > 1 {
+                    Some(model_dir.to_path_buf())
+                } else {
+                    None
+                },
                 dedup_replicated: opts.dedup_replicated,
                 checksum: opts.checksum,
                 skip_verify: opts.skip_verify,
             },
         )?;
         has_dspark = true;
+    } else if stage + 1 == pp && has_embedded_exl3_dspark(&store) {
+        let dspark_out = out_dir.join("dsv41_dspark");
+        pack_deepseek_v41_dspark_exl3(
+            model_dir,
+            &dspark_out,
+            &DsparkPackOptions {
+                tp_size: tp,
+                embed_from: if pp > 1 {
+                    Some(model_dir.to_path_buf())
+                } else {
+                    None
+                },
+                dedup_replicated: opts.dedup_replicated,
+                checksum: opts.checksum,
+                skip_verify: opts.skip_verify,
+            },
+        )?;
+        has_dspark = true;
+    }
+    if has_dspark {
+        let mut meta_obj = stage_meta;
+        meta_obj["has_dspark"] = json!(true);
+        fs::write(
+            out_dir.join("stage_info.json"),
+            serde_json::to_vec_pretty(&meta_obj)?,
+        )?;
     }
 
     Ok(PackSummary {

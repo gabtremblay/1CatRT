@@ -367,6 +367,7 @@ pub(super) fn bind_stage_layers(
             w2_gscales,
             qpn_prepacked: can_qpn,
             moe_layout,
+            inter_local: moe_inter_local,
             shared_gate_up: LinearWeight::resolve(
                 arena,
                 &format!("{lp}.ffn.shared_experts.gate_up_proj"),

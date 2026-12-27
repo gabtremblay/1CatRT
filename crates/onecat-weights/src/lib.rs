@@ -26,6 +26,7 @@ pub mod onecw_writer;
 pub mod pack_dflash2;
 pub mod pack_dsv41;
 mod pack_dsv41_dspark;
+pub mod pack_dsv41_dspark_exl3;
 pub mod pack_dsv41_exl3;
 mod pack_dsv41_layers;
 pub mod pack_engram;
@@ -63,6 +64,7 @@ pub use auto_pack::{
 pub use cache::{PackCache, PackCacheKey, TempPackDir};
 pub use exl3::{
     decode_mul1_f32, dequant_exl3_linear_f32, fwht128_in_place, quantize_f32_to_fp8_block32,
+    quantize_f32_to_mxfp4_v41,
 };
 pub use exl3_slab::{
     Exl3SlabLayout, Exl3TierPlan, compute_exl3_global_tier_plan, h128_tp_bounds,
@@ -106,6 +108,7 @@ pub use pack_dsv41::{
     DsparkPackOptions, Dsv41PackOptions, compute_stage_layer_range, pack_deepseek_v41_dspark,
     pack_deepseek_v41_stage, resolve_pp_partition,
 };
+pub use pack_dsv41_dspark_exl3::{has_embedded_exl3_dspark, pack_deepseek_v41_dspark_exl3};
 pub use pack_dsv41_exl3::{is_exl3_checkpoint, pack_deepseek_v41_exl3_stage};
 pub use pack_engram::{
     ENGRAM_ROW_BYTES, EngramLayerStats, EngramPackOptions, EngramPackStats, pack_engram_sidecars,

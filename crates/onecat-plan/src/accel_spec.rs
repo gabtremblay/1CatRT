@@ -467,20 +467,24 @@ fn dspark_candidate_has_rank0(dir: &Path) -> bool {
 }
 
 fn has_dspark_sidecar(pack_dir: &Path) -> bool {
+    if std::env::var("ONECAT_EXL3_NO_DSPARK")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+    {
+        return false;
+    }
     let explicit = std::env::var_os("ONECAT_DSPARK_DIR")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from);
-    let candidates = [
+    [
         explicit,
         Some(pack_dir.join("dspark")),
         Some(pack_dir.join("dsv41_dspark")),
         pack_dir.parent().map(|p| p.join("dspark")),
         pack_dir.parent().map(|p| p.join("dsv41_dspark")),
-    ];
-    candidates
-        .into_iter()
-        .flatten()
-        .any(|d| dspark_candidate_has_rank0(&d))
+    ]
+    .into_iter()
+    .flatten()
+    .any(|d| dspark_candidate_has_rank0(&d))
 }
 
 /// Returns true iff adaptive dynamic-K speculative scheduling is active for width `k`.
@@ -594,29 +598,26 @@ pub(crate) fn resolve_spec(
                 )
             }
         }
-        ModelFamily::DeepseekV41 => {
-            if drafter.has_dspark {
-                let dk = k.min(5);
-                let mode = spec_mode_label(config, model_cfg, dk);
-                (
-                    AccelDecision::active(
-                        SpecAccelPolicy::DSparkMarkov,
-                        format!(
-                            "DSpark-{dk} ({mode}) + persistent 5-step BF16 Markov drafter ({n_layers}L)"
-                        ),
+        ModelFamily::DeepseekV41 if drafter.has_dspark => {
+            let dk = k.min(5);
+            let mode = spec_mode_label(config, model_cfg, dk);
+            (
+                AccelDecision::active(
+                    SpecAccelPolicy::DSparkMarkov,
+                    format!(
+                        "DSpark-{dk} ({mode}) + persistent 5-step BF16 Markov drafter ({n_layers}L)"
                     ),
-                    dk,
-                )
-            } else {
-                (
-                    AccelDecision::fallback(
-                        SpecAccelPolicy::None,
-                        "no DSpark5 sidecar drafter pack present",
-                    ),
-                    0,
-                )
-            }
+                ),
+                dk,
+            )
         }
+        ModelFamily::DeepseekV41 if config.pp_size > 1 => (
+            AccelDecision::fallback(
+                SpecAccelPolicy::None,
+                "no DSpark5 sidecar drafter pack present",
+            ),
+            0,
+        ),
         ModelFamily::GlmLoop => {
             if drafter.has_dflash2 {
                 let mode = spec_mode_label(config, model_cfg, k);
@@ -720,16 +721,22 @@ pub(crate) fn resolve_spec(
                 )
             }
         }
-        ModelFamily::Inkling2 | ModelFamily::Qwen35Dense | ModelFamily::Gemma4 => {
-            let mode = spec_mode_label(config, model_cfg, k);
+        ModelFamily::DeepseekV41
+        | ModelFamily::Inkling2
+        | ModelFamily::Qwen35Dense
+        | ModelFamily::Gemma4 => {
+            let nk = if matches!(model_cfg.family, ModelFamily::DeepseekV41) {
+                k.min(5)
+            } else {
+                k
+            };
+            let mode = spec_mode_label(config, model_cfg, nk);
             (
                 AccelDecision::active(
                     SpecAccelPolicy::NgramLookup,
-                    format!(
-                        "model-free N-gram prompt-lookup speculative drafter ({mode}, 0 extra VRAM)"
-                    ),
+                    format!("model-free N-gram lookup drafter ({mode}, 0 extra VRAM)"),
                 ),
-                k,
+                nk,
             )
         }
     }
@@ -768,23 +775,16 @@ mod tests {
         };
         assert!(p.matches_pp_stage(&cfg_pp4));
         assert!(p.needs_pp_external_mtp(&cfg_pp4, 5));
-
-        // Non-final PP stages do not load the external sidecar drafter.
         for stage in 0..3 {
             p.pp_stage = stage;
-            assert!(p.matches_pp_stage(&cfg_pp4));
-            assert!(!p.needs_pp_external_mtp(&cfg_pp4, 5));
+            assert!(p.matches_pp_stage(&cfg_pp4) && !p.needs_pp_external_mtp(&cfg_pp4, 5));
         }
         p.pp_stage = 3;
-
-        // Embedded DSpark in rank0.1cw must NOT double-count external mtp_weight_bytes!
         p.drafters = DrafterPresence {
             has_dspark: true,
             ..DrafterPresence::default()
         };
         assert!(!p.needs_pp_external_mtp(&cfg_pp4, 5));
-
-        // Mismatched TP or PP stage must fall back cleanly to formula weights.
         p.tp_size = 2;
         assert!(!p.matches_pp_stage(&cfg_pp4));
         p.tp_size = 4;

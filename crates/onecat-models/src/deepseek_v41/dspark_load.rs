@@ -196,7 +196,11 @@ impl DeepseekV41Rank {
         })?;
 
         let stream = sess.compute_stream();
-        let embed_tokens = DevicePtr::from_raw(arena.get("embed_tokens.weight")?.1);
+        let embed_tokens = match arena.get_opt("embed_tokens.weight") {
+            Some((_, p)) => DevicePtr::from_raw(p),
+            None if self.is_first_stage() && !self.embed_tokens.is_null() => self.embed_tokens,
+            None => anyhow::bail!("DSpark5 sidecar missing embed_tokens.weight"),
+        };
         let mut main_proj = LinearWeight::resolve(&arena, "main_proj")?;
         let mut dspark_qpn8_count = usize::from(prepack_fp8_qpn8_in_place(
             &mut main_proj,
@@ -237,9 +241,10 @@ impl DeepseekV41Rank {
                 DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w2.weight"))?.1);
             let w2_scales =
                 DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w2.scale"))?.1);
+            let dspark_inter_local = (w13_meta.shape[1] / 2) as i32;
             let can_qpn = w13_meta.layout == OnecatQuantLayout::ONECAT_LAYOUT_MXFP4_V41
                 && (self.hidden_size % 64) == 0
-                && (self.moe_inter_local % 32) == 0;
+                && (dspark_inter_local % 32) == 0;
             let w13_gscales = if can_qpn {
                 sess.alloc_buffer((DSPARK_NUM_EXPERTS as usize) * 4)?
             } else {
@@ -261,7 +266,7 @@ impl DeepseekV41Rank {
                         workspace: self.d_workspace.as_mut_ptr(),
                         workspace_bytes: self.d_workspace.len(),
                         num_experts: DSPARK_NUM_EXPERTS,
-                        n_rows: 2 * self.moe_inter_local,
+                        n_rows: 2 * dspark_inter_local,
                         k_cols: self.hidden_size,
                     },
                     stream,
@@ -276,7 +281,7 @@ impl DeepseekV41Rank {
                         workspace_bytes: self.d_workspace.len(),
                         num_experts: DSPARK_NUM_EXPERTS,
                         n_rows: self.hidden_size,
-                        k_cols: self.moe_inter_local,
+                        k_cols: dspark_inter_local,
                     },
                     stream,
                 )?;
@@ -354,6 +359,7 @@ impl DeepseekV41Rank {
                     w2_gscales,
                     qpn_prepacked: can_qpn,
                     moe_layout: w13_meta.layout,
+                    inter_local: dspark_inter_local,
                     shared_gate_up,
                     shared_down,
                 },

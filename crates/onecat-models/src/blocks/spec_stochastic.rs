@@ -13,6 +13,7 @@
 // Pure safe Rust (zero unsafe, zero production unwrap/expect).
 
 use std::ptr;
+use std::sync::OnceLock;
 
 use anyhow::{Result, ensure};
 use onecat_ops::comm as ops_comm;
@@ -32,6 +33,23 @@ pub const STOCHASTIC_DRAFT_TOPK: usize = 32;
 pub const STOCHASTIC_DRAFT_MAX_ROWS: usize = 64;
 const DRAFT_SEED_DOMAIN: u64 = 0xD4AF_75EE_D000_0001;
 const DRAFT_STEP_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// Optional draft temperature scale (`ONECAT_DRAFT_TEMP_SCALE`, clamped `0.1..=1.0`, default `1.0`).
+/// Preserves the exact Leviathan target distribution `p` while allowing sharper draft proposals `q`.
+#[inline]
+fn resolve_draft_temp_scale(raw: Option<&str>) -> f32 {
+    raw.and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map_or(1.0, |v| v.clamp(0.1, 1.0))
+}
+
+#[inline]
+fn draft_temp_scale() -> f32 {
+    static SCALE: OnceLock<f32> = OnceLock::new();
+    *SCALE.get_or_init(|| {
+        resolve_draft_temp_scale(std::env::var("ONECAT_DRAFT_TEMP_SCALE").ok().as_deref())
+    })
+}
 
 /// Lazily allocated scratch for QPN8 Top-32 stochastic drafting (`<= 80 KiB` total).
 pub struct SpecStochasticScratch {
@@ -248,11 +266,8 @@ pub fn merge_filter_sample_draft_row(
         }
     }
 
-    let raw_inv_t = if spec.temperature > 0.0 {
-        spec.temperature.recip()
-    } else {
-        1.0
-    };
+    let eff_t = spec.temperature * draft_temp_scale();
+    let raw_inv_t = if eff_t > 0.0 { eff_t.recip() } else { 1.0 };
     let greedy = spec.temperature.is_nan()
         || spec.temperature <= 0.0
         || !raw_inv_t.is_finite()
@@ -616,5 +631,14 @@ mod tests {
         assert_eq!(ids[0], 42);
         assert_eq!(probs[0], 1.0);
         assert_eq!(ids[1], -1);
+    }
+
+    #[test]
+    fn resolve_draft_temp_scale_defaults_and_clamps() {
+        assert!((resolve_draft_temp_scale(None) - 1.0).abs() < 1e-6);
+        assert!((resolve_draft_temp_scale(Some("0.7")) - 0.7).abs() < 1e-6);
+        assert!((resolve_draft_temp_scale(Some("0.01")) - 0.1).abs() < 1e-6);
+        assert!((resolve_draft_temp_scale(Some("2.5")) - 1.0).abs() < 1e-6);
+        assert!((resolve_draft_temp_scale(Some("nan")) - 1.0).abs() < 1e-6);
     }
 }

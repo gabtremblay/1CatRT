@@ -74,7 +74,10 @@ impl DeepseekV41Rank {
         self.tp_size > 1
             && self.hidden_size == 5120
             && (1..=64).contains(&num_tokens)
-            && comm.is_some_and(|c| c.has_nvlink_p2p() && matches!(c.world_size(), 2 | 4 | 8))
+            && comm.is_some_and(|c| {
+                (c.has_nvlink_p2p() && matches!(c.world_size(), 2 | 4 | 8))
+                    || (c.has_device_comm() && matches!(c.world_size(), 2 | 4))
+            })
     }
 
     /// Fused mHC transition: optionally performs 1-RTT NVLink LL AllReduce on `prev_block_out`
@@ -284,6 +287,11 @@ impl DeepseekV41Rank {
         allow_defer_w2_sg4: bool,
         stream: OnecatStream,
     ) -> Result<MoeDeferMode> {
+        let moe_inter_local = if moe.inter_local > 0 {
+            moe.inter_local
+        } else {
+            self.moe_inter_local
+        };
         let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
         let ws_bytes = self.d_workspace.len();
 
@@ -303,7 +311,7 @@ impl DeepseekV41Rank {
             && num_tokens <= 24
             && num_tokens * top_k <= 144
             && self.hidden_size == 5120
-            && matches!(self.moe_inter_local, 288 | 576)
+            && matches!(moe_inter_local, 288 | 576)
             && router_ws_bytes <= self.d_router_logits.len()
             && ws_bytes >= FUSED_MOE_W2_PART_OFF + w2_part_bytes;
         let can_defer_w2_sg4 = can_planned_moe
@@ -322,7 +330,7 @@ impl DeepseekV41Rank {
         };
         if can_planned_moe
             && num_tokens <= max_fused_m
-            && sh_inter == self.moe_inter_local
+            && sh_inter == moe_inter_local
             && let (
                 crate::LinearWeight::Fp8 {
                     codes: gu_c,
@@ -421,7 +429,7 @@ impl DeepseekV41Rank {
                     num_experts,
                     top_k,
                     hidden_size: self.hidden_size,
-                    intermediate_size: self.moe_inter_local,
+                    intermediate_size: moe_inter_local,
                     swiglu_limit: DSV41_SWIGLU_LIMIT,
                 };
                 // On TP8 M<=8 S>=24 (e.g. M=6 verify, S=36), direct-out 12-warp W2 Route-ZB
@@ -576,7 +584,7 @@ impl DeepseekV41Rank {
                 num_experts,
                 top_k,
                 hidden_size: self.hidden_size,
-                intermediate_size: self.moe_inter_local,
+                intermediate_size: moe_inter_local,
                 swiglu_limit: DSV41_SWIGLU_LIMIT,
             };
             ops_moe::moe_mxfp4_qpn_forward_sg4_planned_fp32(
@@ -733,7 +741,7 @@ impl DeepseekV41Rank {
                 num_experts,
                 top_k,
                 hidden_size: self.hidden_size,
-                intermediate_size: self.moe_inter_local,
+                intermediate_size: moe_inter_local,
                 swiglu_limit: DSV41_SWIGLU_LIMIT,
             };
             if overlap_shared {
@@ -757,7 +765,7 @@ impl DeepseekV41Rank {
                 num_experts,
                 top_k,
                 hidden_size: self.hidden_size,
-                intermediate_size: self.moe_inter_local,
+                intermediate_size: moe_inter_local,
                 swiglu_limit: DSV41_SWIGLU_LIMIT,
                 layout: moe.moe_layout,
                 block_n: 1,

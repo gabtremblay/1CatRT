@@ -387,6 +387,7 @@ pub(super) struct MoeWeights {
     pub(super) w2_gscales: DeviceBuffer, // [num_experts] FP32 (populated when QPN-prepacked)
     pub(super) qpn_prepacked: bool,
     pub(super) moe_layout: OnecatQuantLayout,
+    pub(super) inter_local: i32,
     pub(super) shared_gate_up: LinearWeight,
     pub(super) shared_down: LinearWeight,
 }

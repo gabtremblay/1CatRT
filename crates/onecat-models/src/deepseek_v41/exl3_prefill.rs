@@ -36,6 +36,7 @@ pub(super) fn maybe_load_exl3_bank(
     num_experts: i32,
     top_k: i32,
     max_step_tokens: usize,
+    extra_vram_reserve_bytes: usize,
     stream: OnecatStream,
 ) -> Result<Option<Exl3TieredBank>> {
     if !is_exl3_hybrid {
@@ -55,6 +56,7 @@ pub(super) fn maybe_load_exl3_bank(
         num_experts as usize,
         top_k as usize,
         max_step_tokens,
+        extra_vram_reserve_bytes,
         stream,
     )?;
     Ok(Some(bank))

@@ -446,3 +446,116 @@ pub fn quantize_f32_to_fp8_block32(
     }
     Ok((codes, scales_bytes, sn, sk))
 }
+
+#[inline]
+fn f32_to_e2m1_nibble(v: f32) -> u8 {
+    let a = v.abs();
+    let mag: u8 = if a < 0.25 {
+        0
+    } else if a < 0.75 {
+        1
+    } else if a < 1.25 {
+        2
+    } else if a < 1.75 {
+        3
+    } else if a < 2.50 {
+        4
+    } else if a < 3.50 {
+        5
+    } else if a < 5.00 {
+        6
+    } else {
+        7
+    };
+    if v.is_sign_negative() && mag > 0 {
+        mag | 8
+    } else {
+        mag
+    }
+}
+
+/// Quantizes a row-major `[N, K]` FP32 matrix into DeepSeek-V4.1 MXFP4 (`mxfp4_v41`):
+/// - `codes`: `[N, K/2]` packed E2M1 nibbles (`lo = even col`, `hi = odd col`)
+/// - `scales`: `[N, K/32]` UE8M0 power-of-two exponents (`scale = 2^(e - 127)`)
+pub fn quantize_f32_to_mxfp4_v41(w: &[f32], n: usize, k: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+    if !k.is_multiple_of(32) {
+        bail!("MXFP4 quantization requires k={k} divisible by 32");
+    }
+    if w.len() != n * k {
+        bail!("MXFP4 input len {} != {n}*{k}", w.len());
+    }
+    let k_half = k / 2;
+    let k_groups = k / 32;
+    let mut codes = vec![0u8; n * k_half];
+    let mut scales = vec![0u8; n * k_groups];
+
+    for r in 0..n {
+        let src_row = &w[r * k..(r + 1) * k];
+        let dst_c = &mut codes[r * k_half..(r + 1) * k_half];
+        let dst_s = &mut scales[r * k_groups..(r + 1) * k_groups];
+        for g in 0..k_groups {
+            let blk = &src_row[g * 32..g * 32 + 32];
+            let mut amax = 0.0f32;
+            for &v in blk {
+                if v.is_finite() {
+                    amax = amax.max(v.abs());
+                }
+            }
+            if amax <= 0.0 {
+                dst_s[g] = 0;
+                continue;
+            }
+            let target = amax / 6.0;
+            let bits = target.to_bits();
+            let raw_exp = (((bits >> 23) & 0xFF) as i32) - 127;
+            let exp = if (bits & 0x007F_FFFF) != 0 {
+                raw_exp + 1
+            } else {
+                raw_exp
+            };
+            let u8_e = (exp + 127).clamp(1, 254) as u8;
+            dst_s[g] = u8_e;
+            let inv_scale = 2.0f32.powi(127 - (u8_e as i32));
+            let c_off = g * 16;
+            for j in 0..16 {
+                let lo = f32_to_e2m1_nibble(blk[j * 2] * inv_scale);
+                let hi = f32_to_e2m1_nibble(blk[j * 2 + 1] * inv_scale);
+                dst_c[c_off + j] = (hi << 4) | lo;
+            }
+        }
+    }
+    Ok((codes, scales))
+}
+
+#[cfg(test)]
+mod mxfp4_tests {
+    use super::quantize_f32_to_mxfp4_v41;
+
+    const E2M1_LUT: [f32; 16] = [
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    ];
+
+    #[test]
+    fn mxfp4_v41_roundtrip_matches_e2m1_ue8m0() {
+        let mut src = vec![0.0f32; 64];
+        for (i, v) in src.iter_mut().enumerate() {
+            *v = ((i as f32) - 31.5) * 0.125;
+        }
+        let (codes, scales) = quantize_f32_to_mxfp4_v41(&src, 2, 32).unwrap();
+        assert_eq!(codes.len(), 32);
+        assert_eq!(scales.len(), 2);
+        for r in 0..2 {
+            let sc = 2.0f32.powi((scales[r] as i32) - 127);
+            for j in 0..32 {
+                let byte = codes[r * 16 + (j / 2)];
+                let nib = if j % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+                let dec = E2M1_LUT[nib as usize] * sc;
+                let orig = src[r * 32 + j];
+                assert!(
+                    (dec - orig).abs() <= sc * 1.01,
+                    "row={r} col={j}: orig={orig}, dec={dec}, sc={sc}"
+                );
+            }
+        }
+    }
+}

@@ -34,6 +34,8 @@ mod mla_proj;
 mod moe;
 mod pd_kv;
 mod pp_io;
+mod runner;
+mod spec_single;
 mod types;
 mod verify;
 mod weights;
@@ -223,6 +225,11 @@ pub struct DeepseekV41Rank {
     step_image_runs: Vec<(i32, i32, bool)>,
     dsv41_vision: Option<Box<onecat_vision::deepseek_vit::DeepseekV41VisionTower>>,
     exl3_bank: Option<exl3_bank::Exl3TieredBank>,
+    ngram_drafter: Option<crate::blocks::NgramLookupDrafter>,
+    pending_prefill_aux: Option<(Vec<i32>, Vec<i32>)>,
+    last_verify_state_slots: Vec<i32>,
+    spec_capture_k: usize,
+    spec_max_steps: usize,
 }
 
 impl DeepseekV41Rank {

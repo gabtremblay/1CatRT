@@ -28,10 +28,7 @@ use onecat_ops::{
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
-use super::exl3_bank::{
-    EXL3_DOORBELL_MAX_TOKENS, EXL3_DOORBELL_TIMEOUT_MS, EXL3_DUAL_LANE_MAX_TOKENS,
-    EXL3_YOCO_TAIL_ROWS,
-};
+use super::exl3_bank::{EXL3_DOORBELL_TIMEOUT_MS, EXL3_DUAL_LANE_MAX_TOKENS, EXL3_YOCO_TAIL_ROWS};
 use super::moe::MoeDeferMode;
 use super::types::{
     DSV41_ROUTED_SCALING_FACTOR, DSV41_SWIGLU_LIMIT, MoeWeights, is_qpn8_direct,
@@ -106,10 +103,10 @@ impl DeepseekV41Rank {
         num_tokens: usize,
         stream: OnecatStream,
     ) -> Result<()> {
-        let can_doorbell = (num_tokens as i32) <= EXL3_DOORBELL_MAX_TOKENS
-            && self.top_k == 6
-            && self.hidden_size == 5120;
         if let Some(bank) = self.exl3_bank.as_mut() {
+            let can_doorbell = (num_tokens as i32) <= bank.doorbell_max_tokens
+                && self.top_k == 6
+                && self.hidden_size == 5120;
             bank.set_doorbell_armed(false)?;
             bank.drain_strata_and_promote(stream)?;
             if can_doorbell {
@@ -269,9 +266,9 @@ impl DeepseekV41Rank {
         )?;
 
         // 3. Tiered EXL3 Routed MoE Dispatch (3 regimes).
-        let can_doorbell = active_tokens <= EXL3_DOORBELL_MAX_TOKENS
-            && self.top_k == 6
-            && self.hidden_size == 5120;
+        let doorbell_cap = self.exl3_bank.as_ref().map_or(0, |b| b.doorbell_max_tokens);
+        let can_doorbell =
+            active_tokens <= doorbell_cap && self.top_k == 6 && self.hidden_size == 5120;
         if can_doorbell {
             self.run_exl3_doorbell_decode(
                 local_layer,

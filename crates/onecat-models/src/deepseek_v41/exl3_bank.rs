@@ -28,7 +28,7 @@ use super::types::DSV41_SWIGLU_LIMIT;
 
 pub(super) const EXL3_LRU_SLOTS: usize = 9;
 pub(super) const EXL3_OVF_SLOTS: usize = 32;
-pub(super) const EXL3_DOORBELL_MAX_TOKENS: i32 = 3;
+pub(super) const EXL3_DOORBELL_DEFAULT_MAX_TOKENS: i32 = 6;
 pub(super) const EXL3_DUAL_LANE_MAX_TOKENS: i32 = 24;
 pub(super) const EXL3_PREFILL_CHUNK_ROWS: usize = 512;
 pub(super) const EXL3_YOCO_TAIL_ROWS: usize = 512;
@@ -288,6 +288,7 @@ pub(super) struct Exl3TieredBank {
     pub(super) h_pin_bounce: PinnedBuf<u8>,
     pub(super) cpu_pool: Exl3CpuPool,
     pub(super) doorbell: Exl3Doorbell,
+    pub(super) doorbell_max_tokens: i32,
     pub(super) doorbell_armed: bool,
     pub(super) last_seen_round: u32,
     pub(super) lru_tick: u64,
@@ -335,6 +336,7 @@ impl Exl3TieredBank {
         num_experts: usize,
         top_k: usize,
         max_step_tokens: usize,
+        extra_vram_reserve_bytes: usize,
         stream: OnecatStream,
     ) -> Result<Self> {
         let store = RawSafetensorsStore::open(model_dir)?;
@@ -378,6 +380,7 @@ impl Exl3TieredBank {
             + 64 * 1024 * 1024;
         let auto_vram_budget = (dev_info.free_vram_bytes as usize)
             .saturating_sub((kv_reserve_gb * 1_073_741_824.0) as usize)
+            .saturating_sub(extra_vram_reserve_bytes)
             .saturating_sub(lru_ovf_bytes);
         let vram_budget_bytes = std::env::var("ONECAT_EXL3_VRAM_GB")
             .ok()
@@ -599,6 +602,11 @@ impl Exl3TieredBank {
             h_pin_bounce,
             cpu_pool,
             doorbell,
+            doorbell_max_tokens: std::env::var("ONECAT_EXL3_DOORBELL_MAX_TOKENS")
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .unwrap_or(EXL3_DOORBELL_DEFAULT_MAX_TOKENS)
+                .clamp(1, EXL3_DUAL_LANE_MAX_TOKENS),
             doorbell_armed: false,
             last_seen_round: 0,
             lru_tick: 0,

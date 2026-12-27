@@ -1,0 +1,509 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
+// 1CatRT V2 — ModelRunner trait implementation for DeepseekV41Rank.
+
+use std::ffi::c_void;
+use std::ptr;
+
+use anyhow::{Result, bail};
+use onecat_ops::mem as ops_mem;
+use onecat_ops::mhc as ops_mhc;
+use onecat_ops::{
+    Comm, DeviceMutPtr, Event, GraphCache, HostMutPtr, HostPtr, OnecatHcTransitionDesc,
+    OnecatStream, Session,
+};
+use onecat_plan::AccelerationProfile;
+
+use crate::{
+    ForwardOutcome, GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, StepCancelContext,
+    StepInput,
+};
+
+use super::DeepseekV41Rank;
+use super::types::{
+    DSPARK_MAX_DRAFT_BATCH, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_IMAGE_TOKEN_ID,
+};
+
+impl ModelRunner for DeepseekV41Rank {
+    fn prepare_step(
+        &mut self,
+        _sess: &Session,
+        input: &StepInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.end_verify_capture();
+        self.step_io.validate_step(input)?;
+        self.step_image_runs.clear();
+        if !input.is_pure_decode && input.token_ids.contains(&DSV41_IMAGE_TOKEN_ID) {
+            let mut run_start = 0i32;
+            let mut run_img = input.token_ids[0] == DSV41_IMAGE_TOKEN_ID;
+            for (i, &tid) in input.token_ids.iter().enumerate().skip(1) {
+                let is_img = tid == DSV41_IMAGE_TOKEN_ID;
+                if is_img != run_img {
+                    self.step_image_runs
+                        .push((run_start, (i as i32) - run_start, run_img));
+                    run_start = i as i32;
+                    run_img = is_img;
+                }
+            }
+            self.step_image_runs.push((
+                run_start,
+                (input.token_ids.len() as i32) - run_start,
+                run_img,
+            ));
+        }
+        if self.is_first_stage() {
+            self.step_io
+                .stage_vision_inputs(input.is_pure_decode, &input.vision_inputs);
+        }
+        self.reset_c2_slots(&input.reset_state_slots, stream)?;
+        if !input.is_pure_decode && self.dspark.is_some() {
+            self.pending_prefill_aux = Some(self.dspark_prepare_prefill_aux(input, stream)?);
+        } else {
+            self.pending_prefill_aux = None;
+            self.dspark_clear_aux_capture();
+        }
+        // Overlap CPU Engram pread with Layer 0 GPU compute during eager prefill (M > 32)!
+        let async_engram = input.num_tokens > 32;
+        self.prepare_engram_rows(input, input.num_tokens as usize, async_engram, stream)?;
+        self.prepare_exl3_for_step(input.num_tokens as usize, stream)?;
+        self.step_io.upload_step(input, |s| s, stream)
+    }
+
+    fn prepare_graph_capture(
+        &mut self,
+        _sess: &Session,
+        bucket_size: usize,
+        stream: OnecatStream,
+    ) -> Result<GraphCaptureDims> {
+        self.end_verify_capture();
+        if let Some(bank) = self.exl3_bank.as_ref()
+            && (bucket_size as i32) > bank.doorbell_max_tokens
+        {
+            bail!(
+                "EXL3 decode graph bucket {bucket_size} exceeds doorbell_max_tokens={}; using eager dual-lane",
+                bank.doorbell_max_tokens
+            );
+        }
+        self.prepare_exl3_for_step(bucket_size, stream)?;
+        let dims = self.step_io.prepare_decode_graph_capture(
+            bucket_size,
+            self.dummy_kv_block,
+            self.block_size,
+            self.dummy_state_slot,
+            self.graph_max_kv_len,
+            stream,
+        )?;
+        for channel in &self.engram_channels {
+            ops_mem::memset_async(
+                DeviceMutPtr::from_buf(&channel.raw),
+                0,
+                bucket_size * DSV41_ENGRAM_HEADS * DSV41_ENGRAM_ROW_BYTES,
+                stream,
+            )?;
+        }
+        Ok(dims)
+    }
+
+    fn prepare_graph_replay(
+        &mut self,
+        _sess: &Session,
+        input: &StepInput,
+        bucket_size: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.end_verify_capture();
+        self.step_image_runs.clear();
+        self.reset_c2_slots(&input.reset_state_slots, stream)?;
+        self.prepare_engram_rows(input, bucket_size, false, stream)?;
+        self.prepare_exl3_for_step(bucket_size, stream)?;
+        self.step_io.prepare_decode_graph_replay(
+            input,
+            bucket_size,
+            self.dummy_kv_block,
+            self.block_size,
+            self.dummy_state_slot,
+            |s| s,
+            stream,
+        )
+    }
+
+    fn forward_prepared(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        dims: GraphCaptureDims,
+        logit_token_indices: Option<&[i32]>,
+        stream: OnecatStream,
+    ) -> Result<*const c_void> {
+        match self.forward_prepared_cancelable(
+            sess,
+            comm,
+            dims,
+            logit_token_indices,
+            None,
+            stream,
+        )? {
+            ForwardOutcome::Completed(ptr) => Ok(ptr),
+            ForwardOutcome::Aborted => Ok(ptr::null()),
+        }
+    }
+
+    fn forward_prepared_cancelable(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        dims: GraphCaptureDims,
+        logit_token_indices: Option<&[i32]>,
+        cancel: Option<StepCancelContext<'_>>,
+        stream: OnecatStream,
+    ) -> Result<ForwardOutcome> {
+        let num_layers = self.layers.len();
+        self.forward_prepared_layer_range(
+            sess,
+            comm,
+            dims,
+            logit_token_indices,
+            0,
+            num_layers,
+            true,
+            true,
+            cancel,
+            stream,
+        )
+    }
+
+    fn logits_ptr(&self) -> *const c_void {
+        self.lm_head.logits_ptr()
+    }
+
+    fn lm_head_is_sharded(&self) -> bool {
+        self.lm_head.is_sharded()
+    }
+
+    fn greedy_argmax_prepared(
+        &mut self,
+        comm: Option<&Comm>,
+        num_rows: i32,
+        out_token_ids: *mut i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.lm_head.finish_greedy_argmax(
+            comm,
+            num_rows,
+            DeviceMutPtr::from_typed(out_token_ids),
+            false,
+            true,
+            false,
+            stream,
+        )
+    }
+
+    fn gather_full_logits(
+        &mut self,
+        comm: Option<&Comm>,
+        num_rows: i32,
+        stream: OnecatStream,
+    ) -> Result<*const c_void> {
+        self.lm_head.gather_full_logits(comm, num_rows, stream)
+    }
+
+    fn lm_head_max_full_logit_rows(&self) -> usize {
+        self.lm_head.max_full_logit_rows()
+    }
+
+    fn gather_full_logits_range(
+        &self,
+        comm: Option<&Comm>,
+        row_start: usize,
+        num_rows: usize,
+        stream: OnecatStream,
+    ) -> Result<*const c_void> {
+        self.lm_head
+            .gather_full_logits_range(comm, row_start, num_rows, stream)
+    }
+
+    fn graph_max_kv_len(&self) -> i32 {
+        self.graph_max_kv_len
+    }
+
+    fn usable_kv_blocks(&self) -> usize {
+        self.usable_kv_blocks
+    }
+
+    fn usable_gdn_slots(&self) -> usize {
+        self.step_io.max_batch
+    }
+
+    fn num_gdn_prefix_slots(&self) -> usize {
+        self.num_prefix_slots
+    }
+
+    fn gdn_prefix_slot_start(&self) -> i32 {
+        self.prefix_slot_start
+    }
+
+    fn restore_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
+        self.copy_prefix_state_slots(copies, stream)
+    }
+
+    fn save_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
+        self.copy_prefix_state_slots(copies, stream)
+    }
+
+    #[inline]
+    fn supports_decode_frontier_checkpoints(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn gdn_host_bytes_per_slot(&self) -> usize {
+        self.prefix_state_host_bytes_per_slot()
+    }
+
+    fn evict_gdn_slot_to_host_async(
+        &self,
+        slot: usize,
+        dst_host_buf: HostMutPtr,
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        self.evict_prefix_state_slot_to_host_async(slot, dst_host_buf, dma_stream, done_event)
+    }
+
+    fn prefetch_gdn_slot_from_host_async(
+        &self,
+        src_host_buf: HostPtr,
+        slot: usize,
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        self.prefetch_prefix_state_slot_from_host_async(src_host_buf, slot, dma_stream, done_event)
+    }
+
+    fn accel_profile(&self) -> Option<&AccelerationProfile> {
+        Some(&self.accel)
+    }
+
+    fn has_vision_tower(&self) -> bool {
+        self.dsv41_vision.is_some() || self.step_io.vision_bridge.is_some()
+    }
+
+    #[inline]
+    fn has_mtp(&self) -> bool {
+        self.pp_size == 1
+            && self.spec_max_steps > 0
+            && (self.dspark.is_some() || self.ngram_drafter.is_some())
+    }
+
+    #[inline]
+    fn mtp_steps(&self) -> usize {
+        if self.has_mtp() {
+            self.spec_max_steps
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn mtp_max_batch(&self) -> usize {
+        if !self.has_mtp() {
+            return 0;
+        }
+        DSPARK_MAX_DRAFT_BATCH.min(self.step_io.max_batch)
+    }
+
+    #[inline]
+    fn set_mtp_capture_width(&mut self, k: usize) {
+        let max_k = self.mtp_steps().max(1);
+        self.spec_capture_k = k.clamp(1, max_k);
+    }
+
+    fn prepare_mtp_draft_capture(
+        &mut self,
+        _sess: &Session,
+        bucket_size: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if self.dspark.is_some() {
+            if bucket_size == 0 || bucket_size > DSPARK_MAX_DRAFT_BATCH {
+                bail!("DSpark5 draft bucket {bucket_size} out of 1..={DSPARK_MAX_DRAFT_BATCH}");
+            }
+            self.stage_dummy_dspark_draft_meta(bucket_size, stream)?;
+        }
+        Ok(())
+    }
+
+    fn forward_mtp_draft_prepared(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        bucket_size: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if self.dspark.is_some() {
+            let max_k = self.mtp_steps().max(1);
+            let k = self.spec_capture_k.clamp(1, max_k);
+            self.run_dspark_draft_forward_raw(sess, comm, bucket_size, k, stream)
+        } else {
+            ops_mem::memset_async(
+                DeviceMutPtr::from_buf(&self.lm_head.d_verify_tokens),
+                0,
+                4,
+                stream,
+            )
+        }
+    }
+
+    fn prepare_mtp_verify_capture(
+        &mut self,
+        sess: &Session,
+        bucket_size: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let max_k = self.mtp_steps().max(1);
+        let k1 = self.spec_capture_k.clamp(1, max_k) + 1;
+        let total_toks = bucket_size * k1;
+        if let Some(bank) = self.exl3_bank.as_ref()
+            && (total_toks as i32) > bank.doorbell_max_tokens
+        {
+            bail!(
+                "EXL3 verify graph tokens {total_toks} exceeds doorbell_max_tokens={}; using eager dual-lane",
+                bank.doorbell_max_tokens
+            );
+        }
+        self.prepare_exl3_for_step(total_toks, stream)?;
+        let _ = self.prepare_verify_capture(sess, bucket_size, k1, stream)?;
+        Ok(())
+    }
+
+    fn forward_mtp_verify_prepared(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        bucket_size: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let max_k = self.mtp_steps().max(1);
+        let k1 = self.spec_capture_k.clamp(1, max_k) + 1;
+        let dims = GraphCaptureDims {
+            num_seqs: bucket_size as i32,
+            num_tokens: (bucket_size * k1) as i32,
+            max_q_len: k1 as i32,
+            max_kv_len: self.graph_max_kv_len,
+            max_blocks_per_seq: self.step_io.max_blocks_per_seq_cap as i32,
+        };
+        let _ = self.forward_prepared(sess, comm, dims, None, stream)?;
+        Ok(())
+    }
+
+    fn prepare_mtp_sync_capture(
+        &mut self,
+        _sess: &Session,
+        bucket_size: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if let Some(dspark) = self.dspark.as_mut() {
+            let max_k = self.spec_max_steps.max(1);
+            let count = bucket_size * (self.spec_capture_k.clamp(1, max_k) + 1);
+            dspark.h_ctx_slots[..count].fill(-1);
+            dspark.h_ctx_positions[..count].fill(0);
+            dspark
+                .d_ctx_slots
+                .copy_from_host_slice(&dspark.h_ctx_slots[..count], stream)?;
+            dspark
+                .d_ctx_positions
+                .copy_from_host_slice(&dspark.h_ctx_positions[..count], stream)?;
+        }
+        Ok(())
+    }
+
+    fn forward_mtp_sync_prepared(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        bucket_size: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if self.dspark.is_some() {
+            let max_k = self.mtp_steps().max(1);
+            let count = (bucket_size * (self.spec_capture_k.clamp(1, max_k) + 1)) as i32;
+            self.run_dspark_ctx_commit_raw(sess, comm, count, stream)
+        } else {
+            ops_mem::memset_async(
+                DeviceMutPtr::from_buf(&self.lm_head.d_verify_tokens),
+                0,
+                4,
+                stream,
+            )
+        }
+    }
+
+    fn mtp_prefill_sync(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        input: &StepInput,
+        sampled_tokens: &[i32],
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.run_single_node_mtp_prefill_sync(sess, comm, input, sampled_tokens, stream)
+    }
+
+    fn execute_mtp_round(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        graph_cache: &GraphCache,
+        round: &MtpRoundInput,
+        bucket_size: Option<usize>,
+        stream: OnecatStream,
+    ) -> Result<(Vec<i32>, Vec<i32>)> {
+        self.execute_single_node_mtp_round(sess, comm, graph_cache, round, bucket_size, stream)
+    }
+
+    fn execute_mtp_sync(
+        &mut self,
+        _sess: &Session,
+        _comm: Option<&Comm>,
+        _graph_cache: &GraphCache,
+        sync: &MtpSyncInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.execute_single_node_mtp_sync(sync, stream)
+    }
+
+    fn warmup_comm(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.lm_head
+            .reconcile_optional_packs_lockstep(sess, comm, stream)?;
+        let _ = self.ensure_lm_head_p2p_ll_ready(comm)?;
+        if let Some(tp_comm) = comm
+            && (tp_comm.has_nvlink_p2p()
+                || (tp_comm.has_device_comm() && matches!(tp_comm.world_size(), 2 | 4)))
+        {
+            ops_mhc::comm_ll_ar_mhc_transition_fp32(
+                tp_comm,
+                &OnecatHcTransitionDesc {
+                    num_tokens: 0,
+                    ..Default::default()
+                },
+                stream,
+            )?;
+            if tp_comm.has_nvlink_p2p() && matches!(tp_comm.world_size(), 4 | 8) {
+                self.preload_tp8_sharded_modules(sess, tp_comm, stream)?;
+            }
+        }
+        if self.dcp_size == 4
+            && let Some(dcp_comm) = self.dcp_comm.as_ref().or(comm)
+            && dcp_comm.has_nvlink_p2p()
+        {
+            self.warmup_dcp_p2p(sess, dcp_comm, stream)?;
+        }
+        Ok(())
+    }
+}

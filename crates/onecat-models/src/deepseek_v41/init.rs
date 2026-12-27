@@ -511,6 +511,13 @@ impl DeepseekV41Rank {
             stream,
         )?;
 
+        let (single_node_dspark_dir, extra_dspark_reserve) =
+            super::spec_single::single_node_dspark_reserve(
+                pp_size,
+                plan,
+                has_lm_head,
+                &model_cfg.sources,
+            );
         let exl3_bank = super::exl3_prefill::maybe_load_exl3_bank(
             is_exl3_hybrid,
             sess,
@@ -523,27 +530,21 @@ impl DeepseekV41Rank {
             num_experts,
             top_k,
             max_step_tokens,
+            extra_dspark_reserve,
             stream,
         )?;
-        let headroom_bytes: u64 = if exl3_bank.is_some() {
-            1_610_612_736
-        } else if has_lm_head {
-            5_368_709_120
-        } else {
-            2_147_483_648
-        };
-        let dsv41_vision = (start_layer == 0)
-            .then(|| {
-                onecat_vision::deepseek_vit::DeepseekV41VisionTower::try_load_from_model_dir(
-                    sess,
-                    &model_cfg.sources.model_dir,
-                    hidden_size,
-                    stream,
-                )
-            })
-            .transpose()?
-            .flatten()
-            .map(Box::new);
+        let headroom_bytes = super::spec_single::stage_headroom_bytes(
+            exl3_bank.is_some(),
+            has_lm_head,
+            extra_dspark_reserve,
+        );
+        let dsv41_vision = super::spec_single::maybe_load_dsv41_vision(
+            start_layer,
+            sess,
+            &model_cfg.sources.model_dir,
+            hidden_size,
+            stream,
+        )?;
         let pre_ring_info = device_query(sess.device_id())?;
         let num_prefix_slots = resolve_dsv41_prefix_snapshot_slots(
             plan.enable_prefix_cache && plan.scheduler.pd_role != onecat_plan::PdRole::Decode,
@@ -654,7 +655,7 @@ impl DeepseekV41Rank {
             accel.spec_draft_steps = 0;
         }
 
-        Ok(Self {
+        let mut rank_obj = Self {
             _arena: arena,
             rank,
             tp_size,
@@ -787,6 +788,13 @@ impl DeepseekV41Rank {
             step_image_runs: Vec::new(),
             dsv41_vision,
             exl3_bank,
-        })
+            ngram_drafter: None,
+            pending_prefill_aux: None,
+            last_verify_state_slots: Vec::new(),
+            spec_capture_k: 1,
+            spec_max_steps: 0,
+        };
+        rank_obj.init_single_node_spec(sess, plan, single_node_dspark_dir.as_deref())?;
+        Ok(rank_obj)
     }
 }
