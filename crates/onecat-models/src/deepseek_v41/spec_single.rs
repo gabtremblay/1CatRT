@@ -90,7 +90,7 @@ pub(super) fn stage_headroom_bytes(
     extra_dspark_reserve: usize,
 ) -> u64 {
     if has_exl3_bank {
-        1_610_612_736 + extra_dspark_reserve as u64
+        805_306_368 + extra_dspark_reserve as u64
     } else if has_lm_head {
         5_368_709_120
     } else {

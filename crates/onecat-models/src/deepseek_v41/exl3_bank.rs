@@ -3,8 +3,7 @@
 // 1CatRT V2 — Per-Rank Tiered EXL3 Expert Bank (Hot VRAM + LRU=9 + Shared Overflow
 // + Pinned/Cold Host RAM + Per-Rank AVX-512 CPU Pool + Zero-Sync GPU-Doorbell + Strata).
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
@@ -16,18 +15,14 @@ use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, HostMutPtr, HostPtr, OnecatStream, PinnedBuf, Session,
     device_query,
 };
-use onecat_plan::model_config::ModelSources;
-use onecat_weights::{
-    Exl3SlabLayout, RawSafetensorsStore, compute_exl3_global_tier_plan, h128_tp_bounds,
-    pack_exl3_expert_slab_into,
-};
-use serde_json::Value;
+use onecat_weights::{Exl3SlabLayout, compute_exl3_global_tier_plan, h128_tp_bounds};
 use tracing::{info, warn};
 
 use super::types::DSV41_SWIGLU_LIMIT;
 
 pub(super) const EXL3_LRU_SLOTS: usize = 9;
 pub(super) const EXL3_OVF_SLOTS: usize = 32;
+pub(super) const EXL3_H2D_RING_SLOTS: usize = 4;
 pub(super) const EXL3_DOORBELL_DEFAULT_MAX_TOKENS: i32 = 6;
 pub(super) const EXL3_DUAL_LANE_MAX_TOKENS: i32 = 24;
 pub(super) const EXL3_PREFILL_CHUNK_ROWS: usize = 512;
@@ -36,53 +31,6 @@ pub(super) const EXL3_DOORBELL_SPIN_US: i64 = 2500;
 pub(super) const EXL3_DOORBELL_TIMEOUT_MS: i32 = 4000;
 const EXL3_STRATA_HYSTERESIS_ROUNDS: u64 = 64;
 const EXL3_STRATA_EMA_DECAY: f32 = 0.985;
-
-/// Resolves the source directory containing EXL3 safetensors (`layers.*.ffn.experts.*.w1.trellis`).
-pub(super) fn resolve_exl3_source_dir(sources: &ModelSources) -> Option<PathBuf> {
-    if let Ok(env_dir) = std::env::var("ONECAT_EXL3_MODEL_DIR") {
-        let p = PathBuf::from(env_dir.trim());
-        if p.is_dir() {
-            return Some(p);
-        }
-    }
-    if has_safetensors(&sources.model_dir) {
-        return Some(sources.model_dir.clone());
-    }
-    for cand in [&sources.pack_dir, &sources.model_dir] {
-        let meta_path = cand.join("stage_info.json");
-        if let Ok(raw) = fs::read_to_string(&meta_path)
-            && let Ok(val) = serde_json::from_str::<Value>(&raw)
-            && let Some(src) = val
-                .get("exl3_source_dir")
-                .or_else(|| val.get("model_dir"))
-                .and_then(Value::as_str)
-        {
-            let p = PathBuf::from(src);
-            if has_safetensors(&p) {
-                return Some(p);
-            }
-        }
-    }
-    None
-}
-
-fn has_safetensors(dir: &Path) -> bool {
-    if !dir.is_dir() {
-        return false;
-    }
-    if dir.join("model.safetensors.index.json").is_file() || dir.join("model.safetensors").is_file()
-    {
-        return true;
-    }
-    fs::read_dir(dir).ok().is_some_and(|rd| {
-        rd.flatten().any(|e| {
-            e.path()
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|ext| ext == "safetensors")
-        })
-    })
-}
 
 /// Computes symmetric Zen 4 core affinity `(num_threads, decode_threads, cpu_ids)` for `rank`.
 pub(super) fn resolve_zen4_cpu_pinning(
@@ -281,13 +229,15 @@ impl Exl3LayerBank {
 }
 
 pub(super) struct Exl3TieredBank {
+    // Drop `cpu_pool` FIRST so worker threads stop & join before `layers` or `doorbell` free memory.
+    pub(super) cpu_pool: Exl3CpuPool,
+    pub(super) doorbell: Exl3Doorbell,
     pub(super) rank: usize,
+    pub(super) max_slab_bytes: usize,
     pub(super) layers: Vec<Exl3LayerBank>,
     pub(super) ovf_gpu: Option<Exl3GpuSlotBank>,
     pub(super) d_gpu_bounce: DeviceBuffer,
     pub(super) h_pin_bounce: PinnedBuf<u8>,
-    pub(super) cpu_pool: Exl3CpuPool,
-    pub(super) doorbell: Exl3Doorbell,
     pub(super) doorbell_max_tokens: i32,
     pub(super) doorbell_armed: bool,
     pub(super) last_seen_round: u32,
@@ -304,8 +254,14 @@ pub(super) struct Exl3TieredBank {
     pub(super) d_tile_slot: DeviceBuffer,
     pub(super) d_tile_m: DeviceBuffer,
     pub(super) d_tile_routes: DeviceBuffer,
+    pub(super) h_route_slots: PinnedBuf<i32>,
+    pub(super) h_route_tokens: PinnedBuf<i64>,
+    pub(super) h_route_weights: PinnedBuf<f32>,
+    pub(super) h_tile_slot: PinnedBuf<i32>,
+    pub(super) h_tile_m: PinnedBuf<i32>,
+    pub(super) h_tile_routes: PinnedBuf<i32>,
 
-    // Reusable GPU prefill scratch (chunked to EXL3_PREFILL_CHUNK_ROWS)
+    // Reusable GPU prefill scratch (single-shot pinned H2D + chunked cuBLAS TensorCore GEMM)
     pub(super) d_prefill_w_fp16: DeviceBuffer,
     pub(super) d_prefill_x_rot: DeviceBuffer,
     pub(super) d_prefill_gu: DeviceBuffer,
@@ -313,6 +269,8 @@ pub(super) struct Exl3TieredBank {
     pub(super) d_prefill_y_rot: DeviceBuffer,
     pub(super) d_prefill_tidx: DeviceBuffer,
     pub(super) d_prefill_rw: DeviceBuffer,
+    pub(super) h_prefill_tidx: PinnedBuf<i64>,
+    pub(super) h_prefill_rw: PinnedBuf<f32>,
 
     // Pinned host staging for Dual-Lane CPU+GPU (decode 4..=24 and prefill > 24)
     pub(super) h_topk_ids: PinnedBuf<i32>,
@@ -339,7 +297,7 @@ impl Exl3TieredBank {
         extra_vram_reserve_bytes: usize,
         stream: OnecatStream,
     ) -> Result<Self> {
-        let store = RawSafetensorsStore::open(model_dir)?;
+        let store = super::exl3_prefill::shared_exl3_store(model_dir)?;
         let bounds = h128_tp_bounds(moe_inter_full, tp_size)?;
         let (i0, i1) = bounds[rank];
         let inter_local = i1 - i0;
@@ -370,12 +328,12 @@ impl Exl3TieredBank {
         let max_k2 = layer_k2.iter().copied().max().unwrap_or(6);
         let max_layout = Exl3SlabLayout::compute(max_k2, num_suh_projs, hidden_size, inter_local)?;
 
-        // Query free VRAM and reserve budget for KV cache + prefix rings + scratch + LRU + overflow.
+        // Query free VRAM and reserve budget for INT8+DCP KV cache + prefix rings + LRU + overflow.
         let dev_info = device_query(sess.device_id())?;
         let kv_reserve_gb: f64 = std::env::var("ONECAT_EXL3_KV_RESERVE_GB")
             .ok()
             .and_then(|s| s.trim().parse::<f64>().ok())
-            .unwrap_or(4.5);
+            .unwrap_or(1.8);
         let lru_ovf_bytes = (n_local * EXL3_LRU_SLOTS + EXL3_OVF_SLOTS) * max_layout.payload_bytes
             + 64 * 1024 * 1024;
         let auto_vram_budget = (dev_info.free_vram_bytes as usize)
@@ -388,20 +346,15 @@ impl Exl3TieredBank {
             .map_or(auto_vram_budget, |gb| {
                 ((gb.max(0.5) * 1_073_741_824.0) as usize).min(auto_vram_budget)
             });
+        // Default 0 GiB pinned cold slabs: THP-backed Vec<u8> is faster for Zen 4 AVX-512,
+        // keeps host RAM free for OS page cache during load, and tears down in <10 ms.
         let pin_budget_gb: f64 = std::env::var("ONECAT_EXL3_PIN_GB")
             .ok()
             .and_then(|s| s.trim().parse::<f64>().ok())
-            .unwrap_or(14.0);
+            .unwrap_or(0.0);
         let pin_budget_bytes = (pin_budget_gb.max(0.0) * 1_073_741_824.0) as usize;
 
-        let freq_path = std::env::var("ONECAT_EXL3_FREQ_JSON")
-            .ok()
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
-            .or_else(|| {
-                let p = model_dir.join("expert_freq.json");
-                p.is_file().then_some(p)
-            });
+        let freq_path = super::exl3_prefill::resolve_exl3_freq_path(model_dir);
 
         let plan = compute_exl3_global_tier_plan(
             freq_path.as_deref(),
@@ -423,10 +376,12 @@ impl Exl3TieredBank {
         let doorbell = Exl3Doorbell::new(sess)?;
         cpu_pool.attach_doorbell(Some(&doorbell), EXL3_DOORBELL_SPIN_US)?;
 
-        let d_gpu_bounce = sess.alloc_buffer(max_layout.slab_bytes)?;
-        let mut h_pin_bounce = PinnedBuf::<u8>::zeroed(max_layout.slab_bytes)?;
+        let max_slab_bytes = max_layout.slab_bytes;
+        let d_gpu_bounce = sess.alloc_buffer(EXL3_H2D_RING_SLOTS * max_slab_bytes)?;
+        let mut h_pin_bounce = PinnedBuf::<u8>::zeroed(EXL3_H2D_RING_SLOTS * max_slab_bytes)?;
         let mut layers = Vec::with_capacity(n_local);
         let mut rem_pin_bytes = pin_budget_bytes;
+        let mut scratch = Vec::with_capacity(4 * 1024 * 1024);
 
         for (li, &lid) in layer_ids.iter().enumerate() {
             let k2 = layer_k2[li];
@@ -444,32 +399,6 @@ impl Exl3TieredBank {
             let gpu = Exl3GpuSlotBank::alloc(sess, layout, n_slots.max(1))?;
 
             let mut slot_map_host = vec![-1i32; num_experts];
-            // Stage Hot VRAM experts into slots 0..n_hot.
-            for (slot, &eid) in hot_ids.iter().enumerate() {
-                pack_exl3_expert_slab_into(
-                    &store,
-                    lid,
-                    eid,
-                    i0,
-                    i1,
-                    &layout,
-                    h_pin_bounce.as_mut_slice(),
-                )?;
-                let xfer = Exl3SlabTransferArgs {
-                    host_slab: HostMutPtr::from_mut_slice(h_pin_bounce.as_mut_slice()),
-                    host_pin_bounce: None,
-                    gpu_bounce: DeviceMutPtr::from_buf(&d_gpu_bounce),
-                    bank: gpu.mut_ptrs(),
-                    sizes: gpu.sizes(),
-                    slot: slot as i32,
-                }
-                .to_desc();
-                ops_exl3::stage_slab_h2d(&xfer, stream)?;
-                ops_mem::stream_sync(stream)?;
-                slot_map_host[eid] = slot as i32;
-            }
-
-            // Pack cold experts into one contiguous per-layer host buffer (Pinned when budget allows).
             let cold_total_bytes = n_cold * layout.slab_bytes;
             let mut cold_slabs = if cold_total_bytes > 0 && cold_total_bytes <= rem_pin_bytes {
                 match PinnedBuf::<u8>::zeroed(cold_total_bytes) {
@@ -483,12 +412,23 @@ impl Exl3TieredBank {
                 Exl3HostSlabs::Pageable(vec![0u8; cold_total_bytes])
             };
 
-            for (cidx, &eid) in cold_ids.iter().enumerate() {
-                let off = cidx * layout.slab_bytes;
-                let dst = &mut cold_slabs.as_mut_slice()[off..off + layout.slab_bytes];
-                pack_exl3_expert_slab_into(&store, lid, eid, i0, i1, &layout, dst)?;
-                slot_map_host[eid] = -((cidx as i32) + 1);
-            }
+            super::exl3_prefill::load_exl3_layer_slabs(
+                &store,
+                lid,
+                i0,
+                i1,
+                &layout,
+                max_slab_bytes,
+                hot_ids,
+                cold_ids,
+                &gpu,
+                &d_gpu_bounce,
+                &mut h_pin_bounce,
+                cold_slabs.as_mut_slice(),
+                &mut slot_map_host,
+                &mut scratch,
+                stream,
+            )?;
 
             let d_slot_map = sess.alloc_buffer(num_experts * 4)?;
             d_slot_map.copy_from_host_slice(&slot_map_host, stream)?;
@@ -557,16 +497,25 @@ impl Exl3TieredBank {
         let d_tile_slot = sess.alloc_buffer(max_routes * 4)?;
         let d_tile_m = sess.alloc_buffer(max_routes * 4)?;
         let d_tile_routes = sess.alloc_buffer(max_routes * 4 * 4)?;
+        let h_route_slots = PinnedBuf::<i32>::zeroed(max_routes)?;
+        let h_route_tokens = PinnedBuf::<i64>::zeroed(max_routes)?;
+        let h_route_weights = PinnedBuf::<f32>::zeroed(max_routes)?;
+        let h_tile_slot = PinnedBuf::<i32>::zeroed(max_routes)?;
+        let h_tile_m = PinnedBuf::<i32>::zeroed(max_routes)?;
+        let h_tile_routes = PinnedBuf::<i32>::zeroed(max_routes * 4)?;
 
         let prefill_w_elems = 3 * inter_local * hidden_size;
+        let max_prefill_routes = max_step_tokens * top_k;
         let d_prefill_w_fp16 = sess.alloc_buffer(prefill_w_elems * 2)?;
         let d_prefill_x_rot =
             sess.alloc_buffer(num_suh_projs * EXL3_PREFILL_CHUNK_ROWS * hidden_size * 2)?;
         let d_prefill_gu = sess.alloc_buffer(2 * EXL3_PREFILL_CHUNK_ROWS * inter_local * 2)?;
         let d_prefill_inter = sess.alloc_buffer(EXL3_PREFILL_CHUNK_ROWS * inter_local * 2)?;
         let d_prefill_y_rot = sess.alloc_buffer(EXL3_PREFILL_CHUNK_ROWS * hidden_size * 2)?;
-        let d_prefill_tidx = sess.alloc_buffer(EXL3_PREFILL_CHUNK_ROWS * 8)?;
-        let d_prefill_rw = sess.alloc_buffer(EXL3_PREFILL_CHUNK_ROWS * 4)?;
+        let d_prefill_tidx = sess.alloc_buffer(max_prefill_routes * 8)?;
+        let d_prefill_rw = sess.alloc_buffer(max_prefill_routes * 4)?;
+        let h_prefill_tidx = PinnedBuf::<i64>::zeroed(max_prefill_routes)?;
+        let h_prefill_rw = PinnedBuf::<f32>::zeroed(max_prefill_routes)?;
 
         let h_topk_ids = PinnedBuf::<i32>::zeroed(max_step_tokens * top_k)?;
         let h_topk_weights = PinnedBuf::<f32>::zeroed(max_step_tokens * top_k)?;
@@ -595,13 +544,14 @@ impl Exl3TieredBank {
         );
 
         Ok(Self {
+            cpu_pool,
+            doorbell,
             rank,
+            max_slab_bytes,
             layers,
             ovf_gpu,
             d_gpu_bounce,
             h_pin_bounce,
-            cpu_pool,
-            doorbell,
             doorbell_max_tokens: std::env::var("ONECAT_EXL3_DOORBELL_MAX_TOKENS")
                 .ok()
                 .and_then(|s| s.trim().parse::<i32>().ok())
@@ -620,6 +570,12 @@ impl Exl3TieredBank {
             d_tile_slot,
             d_tile_m,
             d_tile_routes,
+            h_route_slots,
+            h_route_tokens,
+            h_route_weights,
+            h_tile_slot,
+            h_tile_m,
+            h_tile_routes,
             d_prefill_w_fp16,
             d_prefill_x_rot,
             d_prefill_gu,
@@ -627,6 +583,8 @@ impl Exl3TieredBank {
             d_prefill_y_rot,
             d_prefill_tidx,
             d_prefill_rw,
+            h_prefill_tidx,
+            h_prefill_rw,
             h_topk_ids,
             h_topk_weights,
             h_x_fp16,

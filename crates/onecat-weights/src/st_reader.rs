@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 const MAX_ST_HEADER_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_OPEN_SHARDS: usize = 16;
+const MAX_OPEN_SHARDS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RawStDtype {
@@ -248,20 +248,44 @@ impl RawSafetensorsStore {
     }
 
     pub fn read_tensor(&self, key: &str) -> Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        self.read_tensor_into(key, &mut buf)?;
+        Ok(buf)
+    }
+
+    pub fn read_tensor_into(&self, key: &str, out: &mut Vec<u8>) -> Result<()> {
         let e = self
             .entries
             .get(key)
             .ok_or_else(|| anyhow::anyhow!("tensor '{key}' not found in safetensors"))?;
-        let file = self.shard_file(e.shard_idx)?;
-        let mut buf = vec![0u8; e.meta.byte_len];
-        if !buf.is_empty() {
-            file.read_exact_at(&mut buf, e.file_offset)
+        out.resize(e.meta.byte_len, 0);
+        if !out.is_empty() {
+            let file = self.shard_file(e.shard_idx)?;
+            file.read_exact_at(out, e.file_offset)
                 .with_context(|| format!("pread failed for '{key}'"))?;
         }
-        Ok(buf)
+        Ok(())
     }
 
     pub fn read_row_slice(&self, key: &str, row_start: usize, row_count: usize) -> Result<Vec<u8>> {
+        let e = self
+            .entries
+            .get(key)
+            .ok_or_else(|| anyhow::anyhow!("tensor '{key}' not found in safetensors"))?;
+        let tail_elems: usize = e.meta.shape.get(1..).map_or(0, |s| s.iter().product());
+        let row_bytes = tail_elems * e.meta.dtype.elem_bytes();
+        let mut buf = vec![0u8; row_count * row_bytes];
+        self.read_row_slice_into(key, row_start, row_count, &mut buf)?;
+        Ok(buf)
+    }
+
+    pub fn read_row_slice_into(
+        &self,
+        key: &str,
+        row_start: usize,
+        row_count: usize,
+        dst: &mut [u8],
+    ) -> Result<()> {
         let e = self
             .entries
             .get(key)
@@ -278,14 +302,20 @@ impl RawSafetensorsStore {
         }
         let tail_elems: usize = e.meta.shape[1..].iter().copied().product();
         let row_bytes = tail_elems * e.meta.dtype.elem_bytes();
-        let mut buf = vec![0u8; row_count * row_bytes];
-        if !buf.is_empty() {
+        let need = row_count * row_bytes;
+        if dst.len() < need {
+            bail!(
+                "row slice dst too small for '{key}': {} < {need}",
+                dst.len()
+            );
+        }
+        if need > 0 {
             let file = self.shard_file(e.shard_idx)?;
             let off = e.file_offset + (row_start * row_bytes) as u64;
-            file.read_exact_at(&mut buf, off)
+            file.read_exact_at(&mut dst[..need], off)
                 .with_context(|| format!("row pread failed for '{key}'"))?;
         }
-        Ok(buf)
+        Ok(())
     }
 }
 

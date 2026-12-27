@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1CatRT V2 — DeepSeek-V4.1 EXL3 Dual-Lane Prefill (GPU cuBLAS TensorCore + Async AVX-512 BF16)
-// and Tiered Bank Loader Helper.
+// 1CatRT V2 — DeepSeek-V4.1 EXL3 Dual-Lane Prefill (GPU cuBLAS TensorCore + Async AVX-512 BF16),
+// Shared Safetensors Store, Parallel Slab Loader, and Tiered Bank Loader Helper.
 
 use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Result;
 use onecat_ops::linear as ops_linear;
@@ -14,13 +17,211 @@ use onecat_ops::moe_exl3::{
     make_prefill_gather_desc, make_prefill_scatter_desc, make_reconstruct_desc,
 };
 use onecat_ops::{
-    DeviceMutPtr, DevicePtr, HostMutPtr, HostPtr, OnecatGemmFp16Desc, OnecatStream, Session,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, HostMutPtr, HostPtr, OnecatGemmFp16Desc, OnecatStream,
+    PinnedBuf, Session,
 };
 use onecat_plan::ModelConfig;
+use onecat_plan::model_config::ModelSources;
+use onecat_weights::{Exl3SlabLayout, RawSafetensorsStore, pack_exl3_expert_slab_with_scratch};
+use serde_json::Value;
 
 use super::DeepseekV41Rank;
-use super::exl3_bank::{EXL3_PREFILL_CHUNK_ROWS, Exl3TieredBank, resolve_exl3_source_dir};
+use super::exl3_bank::{
+    EXL3_H2D_RING_SLOTS, EXL3_OVF_SLOTS, EXL3_PREFILL_CHUNK_ROWS, Exl3GpuSlotBank, Exl3TieredBank,
+};
 use super::types::DSV41_SWIGLU_LIMIT;
+
+type SharedExl3StoreEntry = (PathBuf, Arc<RawSafetensorsStore>);
+
+static SHARED_EXL3_STORE: OnceLock<Mutex<Option<SharedExl3StoreEntry>>> = OnceLock::new();
+
+/// Shares one parsed `RawSafetensorsStore` across all local TP ranks to avoid 4x header parses.
+pub(super) fn shared_exl3_store(model_dir: &Path) -> Result<Arc<RawSafetensorsStore>> {
+    let cell = SHARED_EXL3_STORE.get_or_init(|| Mutex::new(None));
+    let mut guard = cell
+        .lock()
+        .map_err(|_| anyhow::anyhow!("SHARED_EXL3_STORE mutex poisoned"))?;
+    if let Some((cached_dir, store)) = guard.as_ref()
+        && cached_dir == model_dir
+    {
+        return Ok(Arc::clone(store));
+    }
+    let store = Arc::new(RawSafetensorsStore::open(model_dir)?);
+    *guard = Some((model_dir.to_path_buf(), Arc::clone(&store)));
+    Ok(store)
+}
+
+/// Resolves the source directory containing EXL3 safetensors (`layers.*.ffn.experts.*.w1.trellis`).
+pub(super) fn resolve_exl3_source_dir(sources: &ModelSources) -> Option<PathBuf> {
+    if let Ok(env_dir) = std::env::var("ONECAT_EXL3_MODEL_DIR") {
+        let p = PathBuf::from(env_dir.trim());
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    if has_safetensors(&sources.model_dir) {
+        return Some(sources.model_dir.clone());
+    }
+    for cand in [&sources.pack_dir, &sources.model_dir] {
+        let meta_path = cand.join("stage_info.json");
+        if let Ok(raw) = fs::read_to_string(&meta_path)
+            && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            && let Some(src) = val
+                .get("exl3_source_dir")
+                .or_else(|| val.get("model_dir"))
+                .and_then(Value::as_str)
+        {
+            let p = PathBuf::from(src);
+            if has_safetensors(&p) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn has_safetensors(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    if dir.join("model.safetensors.index.json").is_file() || dir.join("model.safetensors").is_file()
+    {
+        return true;
+    }
+    fs::read_dir(dir).ok().is_some_and(|rd| {
+        rd.flatten().any(|e| {
+            e.path()
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext == "safetensors")
+        })
+    })
+}
+
+/// Resolves an optional calibrated expert-frequency JSON for global hits/byte tiering.
+pub(super) fn resolve_exl3_freq_path(model_dir: &Path) -> Option<PathBuf> {
+    let env_freq = std::env::var("ONECAT_EXL3_FREQ_JSON")
+        .ok()
+        .map(|s| PathBuf::from(s.trim()));
+    let engram_freq = std::env::var("ONECAT_ENGRAM_DIR")
+        .ok()
+        .map(|s| PathBuf::from(s.trim()).join("expert_frequencies_131k.json"));
+    let candidates = [
+        env_freq,
+        Some(model_dir.join("expert_freq.json")),
+        Some(model_dir.join("expert_frequencies_131k.json")),
+        engram_freq,
+    ];
+    candidates.into_iter().flatten().find(|p| p.is_file())
+}
+
+/// Packs one layer's hot experts via 4-slot overlapped H2D ring and cold experts across 2 threads.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_exl3_layer_slabs(
+    store: &RawSafetensorsStore,
+    lid: usize,
+    i0: usize,
+    i1: usize,
+    layout: &Exl3SlabLayout,
+    max_slab_bytes: usize,
+    hot_ids: &[usize],
+    cold_ids: &[usize],
+    gpu: &Exl3GpuSlotBank,
+    d_gpu_bounce: &DeviceBuffer,
+    h_pin_bounce: &mut PinnedBuf<u8>,
+    cold_slabs: &mut [u8],
+    slot_map_host: &mut [i32],
+    scratch: &mut Vec<u8>,
+    stream: OnecatStream,
+) -> Result<()> {
+    let gpu_mut = gpu.mut_ptrs();
+    let gpu_sizes = gpu.sizes();
+    for (slot, &eid) in hot_ids.iter().enumerate() {
+        let r = slot % EXL3_H2D_RING_SLOTS;
+        if slot >= EXL3_H2D_RING_SLOTS && r == 0 {
+            ops_mem::stream_sync(stream)?;
+        }
+        let ring_off = r * max_slab_bytes;
+        let pin_slice = &mut h_pin_bounce.as_mut_slice()[ring_off..ring_off + layout.slab_bytes];
+        pack_exl3_expert_slab_with_scratch(store, lid, eid, i0, i1, layout, pin_slice, scratch)?;
+        let xfer = Exl3SlabTransferArgs {
+            host_slab: HostMutPtr::from_mut_slice(pin_slice),
+            host_pin_bounce: None,
+            gpu_bounce: DeviceMutPtr::from_buf_offset(d_gpu_bounce, ring_off),
+            bank: gpu_mut,
+            sizes: gpu_sizes,
+            slot: slot as i32,
+        }
+        .to_desc();
+        ops_exl3::stage_slab_h2d(&xfer, stream)?;
+        slot_map_host[eid] = slot as i32;
+    }
+    if !hot_ids.is_empty() {
+        ops_mem::stream_sync(stream)?;
+    }
+
+    let n_cold = cold_ids.len();
+    for (cidx, &eid) in cold_ids.iter().enumerate() {
+        slot_map_host[eid] = -((cidx as i32) + 1);
+    }
+    if n_cold == 0 {
+        return Ok(());
+    }
+    let split = n_cold / 2;
+    if split == 0 {
+        for (cidx, &eid) in cold_ids.iter().enumerate() {
+            let off = cidx * layout.slab_bytes;
+            let dst = &mut cold_slabs[off..off + layout.slab_bytes];
+            pack_exl3_expert_slab_with_scratch(store, lid, eid, i0, i1, layout, dst, scratch)?;
+        }
+        return Ok(());
+    }
+    let (left_ids, right_ids) = cold_ids.split_at(split);
+    let (left_buf, right_buf) = cold_slabs.split_at_mut(split * layout.slab_bytes);
+    let (res_l, res_r) = std::thread::scope(|s| {
+        let h_r = s.spawn(move || -> Result<()> {
+            let mut sc = Vec::with_capacity(4 * 1024 * 1024);
+            for (i, &eid) in right_ids.iter().enumerate() {
+                let off = i * layout.slab_bytes;
+                pack_exl3_expert_slab_with_scratch(
+                    store,
+                    lid,
+                    eid,
+                    i0,
+                    i1,
+                    layout,
+                    &mut right_buf[off..off + layout.slab_bytes],
+                    &mut sc,
+                )?;
+            }
+            Ok(())
+        });
+        let mut r_l = Ok(());
+        for (i, &eid) in left_ids.iter().enumerate() {
+            let off = i * layout.slab_bytes;
+            if let Err(e) = pack_exl3_expert_slab_with_scratch(
+                store,
+                lid,
+                eid,
+                i0,
+                i1,
+                layout,
+                &mut left_buf[off..off + layout.slab_bytes],
+                scratch,
+            ) {
+                r_l = Err(e);
+                break;
+            }
+        }
+        let r_r = h_r
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("EXL3 cold slab worker panicked")));
+        (r_l, r_r)
+    });
+    res_l?;
+    res_r?;
+    Ok(())
+}
 
 /// Conditionally loads the per-rank tiered EXL3 expert bank when running in EXL3 hybrid mode.
 #[allow(clippy::too_many_arguments)]
@@ -63,7 +264,7 @@ pub(super) fn maybe_load_exl3_bank(
 }
 
 impl DeepseekV41Rank {
-    /// Regime 3 (`n > 24`): Dual-Lane Prefill (GPU cuBLAS TensorCore + Async AVX-512 BF16).
+    /// Regime 3 (`n > 24`): Dual-Lane Prefill (GPU cuBLAS TensorCore + Balanced Async AVX-512).
     pub(super) fn run_exl3_dual_lane_prefill(
         &mut self,
         sess: &Session,
@@ -101,7 +302,6 @@ impl DeepseekV41Rank {
         )?;
         ops_mem::stream_sync(stream)?;
 
-        // Group routes by expert ID and partition into GPU-hot vs CPU-cold lanes.
         let mut by_expert: HashMap<usize, (Vec<i64>, Vec<f32>)> = HashMap::new();
         {
             let ids = &bank.h_topk_ids.as_slice()[..n_routes_total];
@@ -119,13 +319,11 @@ impl DeepseekV41Rank {
             }
         }
 
-        let mut gpu_hot_list: Vec<(i32, Vec<i64>, Vec<f32>)> = Vec::new();
-        let mut gpu_cold_stage_list: Vec<(usize, Vec<i64>, Vec<f32>)> = Vec::new();
-        let mut cold_toks = Vec::new();
-        let mut cold_cidxs = Vec::new();
-        let mut cold_ws = Vec::new();
+        let total_active = by_expert.len();
+        let cpu_cap = (total_active / 6).clamp(8, 48);
         let cpu_has_bf16 = ops_exl3::cpu_has_avx512_bf16();
-
+        let mut gpu_hot_list: Vec<(i32, Vec<i64>, Vec<f32>)> = Vec::new();
+        let mut cold_all: Vec<(usize, Vec<i64>, Vec<f32>)> = Vec::new();
         {
             let layer = &bank.layers[local_layer];
             let mut eids: Vec<usize> = by_expert.keys().copied().collect();
@@ -138,19 +336,29 @@ impl DeepseekV41Rank {
                 if s >= 0 {
                     gpu_hot_list.push((s, toks, rws));
                 } else {
-                    let cidx = (-(s + 1)) as usize;
-                    // Cold experts with m in [4..=96] run on Zen 4 AVX-512 BF16 concurrently with GPU!
-                    // Tiny/huge cold experts stage into GPU overflow slot 0 for cuBLAS Tensor Cores.
-                    if cpu_has_bf16 && toks.len() >= 4 && toks.len() <= 96 {
-                        for (&t, &w) in toks.iter().zip(rws.iter()) {
-                            cold_toks.push(t as i32);
-                            cold_cidxs.push(cidx as i32);
-                            cold_ws.push(w);
-                        }
-                    } else {
-                        gpu_cold_stage_list.push((cidx, toks, rws));
-                    }
+                    cold_all.push(((-(s + 1)) as usize, toks, rws));
                 }
+            }
+        }
+
+        // Send up to `cpu_cap` medium-sized cold experts (`4 <= m <= 24`) to Zen 4 AVX-512 so CPU
+        // overlaps cleanly with GPU Tensor Cores without becoming the prefill bottleneck.
+        let mut gpu_cold_stage_list: Vec<(usize, Vec<i64>, Vec<f32>)> = Vec::new();
+        let mut cold_toks = Vec::new();
+        let mut cold_cidxs = Vec::new();
+        let mut cold_ws = Vec::new();
+        let mut cpu_experts_assigned = 0usize;
+        for (cidx, toks, rws) in cold_all {
+            if cpu_has_bf16 && cpu_experts_assigned < cpu_cap && toks.len() >= 4 && toks.len() <= 24
+            {
+                cpu_experts_assigned += 1;
+                for (&t, &w) in toks.iter().zip(rws.iter()) {
+                    cold_toks.push(t as i32);
+                    cold_cidxs.push(cidx as i32);
+                    cold_ws.push(w);
+                }
+            } else {
+                gpu_cold_stage_list.push((cidx, toks, rws));
             }
         }
 
@@ -176,57 +384,109 @@ impl DeepseekV41Rank {
             bank.cpu_pool.submit(&job)?;
         }
 
-        ops_mem::memset_async(out_fp32_ptr, 0, n * h * 4, stream)?;
-
-        // Process GPU hot experts via reconstruct_fp16 + cuBLAS Tensor Cores.
-        for (slot, toks, rws) in &gpu_hot_list {
-            Self::run_prefill_one_gpu_slot(
-                sess,
-                bank,
-                local_layer,
-                *slot,
-                false,
-                x_in_ptr,
-                out_fp32_ptr,
-                toks,
-                rws,
+        // Pack ALL GPU experts' token indices & weights into pinned memory once -> ONE async H2D!
+        let mut gpu_hot_spans: Vec<(i32, usize, usize)> = Vec::with_capacity(gpu_hot_list.len());
+        let mut gpu_cold_spans: Vec<(usize, usize, usize)> =
+            Vec::with_capacity(gpu_cold_stage_list.len());
+        let mut cursor = 0usize;
+        {
+            let h_tidx = bank.h_prefill_tidx.as_mut_slice();
+            let h_rw = bank.h_prefill_rw.as_mut_slice();
+            for (slot, toks, rws) in &gpu_hot_list {
+                let len = toks.len();
+                h_tidx[cursor..cursor + len].copy_from_slice(toks);
+                h_rw[cursor..cursor + len].copy_from_slice(rws);
+                gpu_hot_spans.push((*slot, cursor, len));
+                cursor += len;
+            }
+            for (cidx, toks, rws) in &gpu_cold_stage_list {
+                let len = toks.len();
+                h_tidx[cursor..cursor + len].copy_from_slice(toks);
+                h_rw[cursor..cursor + len].copy_from_slice(rws);
+                gpu_cold_spans.push((*cidx, cursor, len));
+                cursor += len;
+            }
+        }
+        if cursor > 0 {
+            ops_mem::memcpy_h2d_slice_async(
+                DeviceMutPtr::from_buf(&bank.d_prefill_tidx),
+                &bank.h_prefill_tidx.as_slice()[..cursor],
+                stream,
+            )?;
+            ops_mem::memcpy_h2d_slice_async(
+                DeviceMutPtr::from_buf(&bank.d_prefill_rw),
+                &bank.h_prefill_rw.as_slice()[..cursor],
                 stream,
             )?;
         }
 
-        // Stage remaining heavy cold experts into overflow slot 0 and run cuBLAS Tensor Cores.
-        for (cidx, toks, rws) in &gpu_cold_stage_list {
-            if let Some(ovf) = &bank.ovf_gpu {
-                let layer = &mut bank.layers[local_layer];
-                let off = cidx * layer.layout.slab_bytes;
-                let is_pinned = layer.cold_slabs.is_pinned();
-                let slab_slice =
-                    &mut layer.cold_slabs.as_mut_slice()[off..off + layer.layout.slab_bytes];
-                let pin_bounce = if is_pinned {
-                    None
-                } else {
-                    Some(HostMutPtr::from_mut_slice(bank.h_pin_bounce.as_mut_slice()))
-                };
-                let xfer = Exl3SlabTransferArgs {
-                    host_slab: HostMutPtr::from_mut_slice(slab_slice),
-                    host_pin_bounce: pin_bounce,
-                    gpu_bounce: DeviceMutPtr::from_buf(&bank.d_gpu_bounce),
-                    bank: ovf.mut_ptrs(),
-                    sizes: layer.gpu.sizes(),
-                    slot: 0,
+        ops_mem::memset_async(out_fp32_ptr, 0, n * h * 4, stream)?;
+
+        // Process GPU hot experts via reconstruct_fp16 + cuBLAS Tensor Cores (zero syncs!).
+        for &(slot, span_off, span_len) in &gpu_hot_spans {
+            Self::run_prefill_one_gpu_slot(
+                sess,
+                bank,
+                local_layer,
+                slot,
+                false,
+                x_in_ptr,
+                out_fp32_ptr,
+                span_off,
+                span_len,
+                stream,
+            )?;
+        }
+
+        // Stage remaining cold experts into rotating overflow slots using the 4-slot bounce ring.
+        if bank.ovf_gpu.is_some() {
+            let max_slab = bank.max_slab_bytes;
+            for (idx, &(cidx, span_off, span_len)) in gpu_cold_spans.iter().enumerate() {
+                let ovf_slot = (idx % EXL3_OVF_SLOTS) as i32;
+                let ring_slot = idx % EXL3_H2D_RING_SLOTS;
+                if idx >= EXL3_H2D_RING_SLOTS && ring_slot == 0 {
+                    ops_mem::stream_sync(stream)?;
                 }
-                .to_desc();
-                ops_exl3::stage_slab_h2d(&xfer, stream)?;
+                let ring_off = ring_slot * max_slab;
+                {
+                    let ovf = bank
+                        .ovf_gpu
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("EXL3 overflow bank missing"))?;
+                    let layer = &mut bank.layers[local_layer];
+                    let off = cidx * layer.layout.slab_bytes;
+                    let is_pinned = layer.cold_slabs.is_pinned();
+                    let slab_slice =
+                        &mut layer.cold_slabs.as_mut_slice()[off..off + layer.layout.slab_bytes];
+                    let pin_bounce = if is_pinned {
+                        None
+                    } else {
+                        Some(HostMutPtr::from_mut_slice(
+                            &mut bank.h_pin_bounce.as_mut_slice()
+                                [ring_off..ring_off + layer.layout.slab_bytes],
+                        ))
+                    };
+                    let xfer = Exl3SlabTransferArgs {
+                        host_slab: HostMutPtr::from_mut_slice(slab_slice),
+                        host_pin_bounce: pin_bounce,
+                        gpu_bounce: DeviceMutPtr::from_buf_offset(&bank.d_gpu_bounce, ring_off),
+                        bank: ovf.mut_ptrs(),
+                        sizes: layer.gpu.sizes(),
+                        slot: ovf_slot,
+                    }
+                    .to_desc();
+                    ops_exl3::stage_slab_h2d(&xfer, stream)?;
+                }
                 Self::run_prefill_one_gpu_slot(
                     sess,
                     bank,
                     local_layer,
-                    0,
+                    ovf_slot,
                     true,
                     x_in_ptr,
                     out_fp32_ptr,
-                    toks,
-                    rws,
+                    span_off,
+                    span_len,
                     stream,
                 )?;
             }
@@ -258,8 +518,8 @@ impl DeepseekV41Rank {
         use_ovf: bool,
         x_in_ptr: DevicePtr,
         out_fp32_ptr: DeviceMutPtr,
-        toks: &[i64],
-        rws: &[f32],
+        span_off: usize,
+        span_len: usize,
         stream: OnecatStream,
     ) -> Result<()> {
         let layer = &bank.layers[local_layer];
@@ -295,7 +555,6 @@ impl DeepseekV41Rank {
         let w3_fp16 = DeviceMutPtr::from_buf_offset(&bank.d_prefill_w_fp16, w3_off);
         let w2_fp16 = DeviceMutPtr::from_buf_offset(&bank.d_prefill_w_fp16, w2_off);
 
-        // Reconstruct W1, W3 ([inter, H]) and W2 ([H, inter]) once into disjoint scratch regions.
         ops_exl3::reconstruct_fp16(
             &make_reconstruct_desc(w1_fp16, w1_tr, kb_w13, nb_w13, nb_w13, 0, k2),
             stream,
@@ -313,19 +572,18 @@ impl DeepseekV41Rank {
         let w3_ro = DevicePtr::from_buf_offset(&bank.d_prefill_w_fp16, w3_off);
         let w2_ro = DevicePtr::from_buf_offset(&bank.d_prefill_w_fp16, w2_off);
 
-        for (t_chunk, w_chunk) in toks
-            .chunks(EXL3_PREFILL_CHUNK_ROWS)
-            .zip(rws.chunks(EXL3_PREFILL_CHUNK_ROWS))
-        {
-            let m = t_chunk.len() as i32;
-            bank.d_prefill_tidx.copy_from_host_slice(t_chunk, stream)?;
-            bank.d_prefill_rw.copy_from_host_slice(w_chunk, stream)?;
+        let mut pos = 0usize;
+        while pos < span_len {
+            let chunk_len = (span_len - pos).min(EXL3_PREFILL_CHUNK_ROWS);
+            let m = chunk_len as i32;
+            let tidx_ptr = DevicePtr::from_buf_offset(&bank.d_prefill_tidx, (span_off + pos) * 8);
+            let rw_ptr = DevicePtr::from_buf_offset(&bank.d_prefill_rw, (span_off + pos) * 4);
 
             ops_exl3::prefill_gather_had128(
                 &make_prefill_gather_desc(
                     DeviceMutPtr::from_buf(&bank.d_prefill_x_rot),
                     x_in_ptr,
-                    DevicePtr::from_buf(&bank.d_prefill_tidx),
+                    tidx_ptr,
                     w13_suh,
                     m,
                     sp,
@@ -388,7 +646,7 @@ impl DeepseekV41Rank {
                         &bank.d_prefill_gu,
                         (m as usize) * (inter as usize) * 2,
                     ),
-                    route_weights: DevicePtr::from_buf(&bank.d_prefill_rw),
+                    route_weights: rw_ptr,
                     w13_svh_fp16: w13_svh,
                     w2_suh_fp16: w2_suh,
                     swiglu_limit: DSV41_SWIGLU_LIMIT,
@@ -421,13 +679,14 @@ impl DeepseekV41Rank {
                 &make_prefill_scatter_desc(
                     out_fp32_ptr,
                     DevicePtr::from_buf(&bank.d_prefill_y_rot),
-                    DevicePtr::from_buf(&bank.d_prefill_tidx),
+                    tidx_ptr,
                     w2_svh,
                     m,
                     h,
                 ),
                 stream,
             )?;
+            pos += chunk_len;
         }
         Ok(())
     }

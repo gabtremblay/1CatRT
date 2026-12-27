@@ -132,6 +132,32 @@ pub fn pack_exl3_expert_slab_into(
     layout: &Exl3SlabLayout,
     dst: &mut [u8],
 ) -> Result<()> {
+    let mut scratch = Vec::new();
+    pack_exl3_expert_slab_with_scratch(
+        store,
+        layer_id,
+        expert_id,
+        i0,
+        i1,
+        layout,
+        dst,
+        &mut scratch,
+    )
+}
+
+/// Packs one routed EXL3 expert using a caller-owned reusable `scratch` buffer and direct
+/// row-sliced `pread` for `w2.trellis` (cutting disk I/O and eliminating per-tensor allocations).
+#[allow(clippy::too_many_arguments)]
+pub fn pack_exl3_expert_slab_with_scratch(
+    store: &RawSafetensorsStore,
+    layer_id: usize,
+    expert_id: usize,
+    i0: usize,
+    i1: usize,
+    layout: &Exl3SlabLayout,
+    dst: &mut [u8],
+    scratch: &mut Vec<u8>,
+) -> Result<()> {
     if i1 <= i0 || i1 - i0 != layout.inter_local {
         bail!(
             "EXL3 TP slice [{i0}..{i1}] width does not match layout.inter_local ({})",
@@ -155,11 +181,11 @@ pub fn pack_exl3_expert_slab_into(
     // 1. w1 & w3 trellis sliced along dim1 [nb0..nb0+nb_local] into off0 as [2, kb_w13, nb_local, w_u16]
     for (proj_idx, proj) in ["w1", "w3"].iter().enumerate() {
         let k = format!("{ep}.{proj}.trellis");
-        let m = store
+        let nb_full = store
             .meta(&k)
-            .ok_or_else(|| anyhow::anyhow!("missing '{k}'"))?;
-        let nb_full = m.shape[1];
-        let raw = store.read_tensor(&k)?;
+            .ok_or_else(|| anyhow::anyhow!("missing '{k}'"))?
+            .shape[1];
+        store.read_tensor_into(&k, scratch)?;
         let row_full_bytes = nb_full * tile_bytes;
         let row_sub_bytes = nb_local * tile_bytes;
         let base_out = layout.off0 + proj_idx * half_w13_bytes;
@@ -167,38 +193,39 @@ pub fn pack_exl3_expert_slab_into(
             let src_off = bk * row_full_bytes + nb0 * tile_bytes;
             let dst_off = base_out + bk * row_sub_bytes;
             dst[dst_off..dst_off + row_sub_bytes]
-                .copy_from_slice(&raw[src_off..src_off + row_sub_bytes]);
+                .copy_from_slice(&scratch[src_off..src_off + row_sub_bytes]);
         }
     }
 
-    // 2. w2 trellis sliced along dim0 [nb0..nb0+nb_local] into off1 as [kb_w2, nb_w2, w_u16]
+    // 2. w2 trellis sliced directly along dim0 [nb0..nb0+nb_local] via zero-copy pread!
     {
         let k = format!("{ep}.w2.trellis");
-        let m = store
-            .meta(&k)
-            .ok_or_else(|| anyhow::anyhow!("missing '{k}'"))?;
-        let nb_w2 = m.shape[1];
-        let raw = store.read_tensor(&k)?;
-        let row_bytes = nb_w2 * tile_bytes;
-        let src_off = nb0 * row_bytes;
-        dst[layout.off1..layout.off1 + layout.b1]
-            .copy_from_slice(&raw[src_off..src_off + layout.b1]);
+        store.read_row_slice_into(
+            &k,
+            nb0,
+            nb_local,
+            &mut dst[layout.off1..layout.off1 + layout.b1],
+        )?;
     }
 
     // 3. w13_suh into off2
     let suh1_k = format!("{ep}.w1.suh");
-    let suh1_m = store
+    let suh1_dt = store
         .meta(&suh1_k)
-        .ok_or_else(|| anyhow::anyhow!("missing '{suh1_k}'"))?;
-    let suh1_fp16 = raw_to_fp16_bytes(suh1_m.dtype, &store.read_tensor(&suh1_k)?)?;
+        .ok_or_else(|| anyhow::anyhow!("missing '{suh1_k}'"))?
+        .dtype;
+    store.read_tensor_into(&suh1_k, scratch)?;
+    let suh1_fp16 = raw_to_fp16_bytes(suh1_dt, scratch)?;
     let h_bytes = layout.hidden_size * 2;
     dst[layout.off2..layout.off2 + h_bytes].copy_from_slice(&suh1_fp16[..h_bytes]);
     if layout.num_suh_projs == 2 {
         let suh3_k = format!("{ep}.w3.suh");
-        let suh3_m = store
+        let suh3_dt = store
             .meta(&suh3_k)
-            .ok_or_else(|| anyhow::anyhow!("missing '{suh3_k}'"))?;
-        let suh3_fp16 = raw_to_fp16_bytes(suh3_m.dtype, &store.read_tensor(&suh3_k)?)?;
+            .ok_or_else(|| anyhow::anyhow!("missing '{suh3_k}'"))?
+            .dtype;
+        store.read_tensor_into(&suh3_k, scratch)?;
+        let suh3_fp16 = raw_to_fp16_bytes(suh3_dt, scratch)?;
         dst[layout.off2 + h_bytes..layout.off2 + 2 * h_bytes]
             .copy_from_slice(&suh3_fp16[..h_bytes]);
     }
@@ -207,10 +234,12 @@ pub fn pack_exl3_expert_slab_into(
     let inter_bytes = layout.inter_local * 2;
     for (proj_idx, proj) in ["w1", "w3"].iter().enumerate() {
         let k = format!("{ep}.{proj}.svh");
-        let m = store
+        let dt = store
             .meta(&k)
-            .ok_or_else(|| anyhow::anyhow!("missing '{k}'"))?;
-        let fp16 = raw_to_fp16_bytes(m.dtype, &store.read_tensor(&k)?)?;
+            .ok_or_else(|| anyhow::anyhow!("missing '{k}'"))?
+            .dtype;
+        store.read_tensor_into(&k, scratch)?;
+        let fp16 = raw_to_fp16_bytes(dt, scratch)?;
         let dst_off = layout.off3 + proj_idx * inter_bytes;
         dst[dst_off..dst_off + inter_bytes].copy_from_slice(&fp16[i0 * 2..i0 * 2 + inter_bytes]);
     }
@@ -218,10 +247,12 @@ pub fn pack_exl3_expert_slab_into(
     // 5. w2_suh [i0..i1] into off4
     {
         let k = format!("{ep}.w2.suh");
-        let m = store
+        let dt = store
             .meta(&k)
-            .ok_or_else(|| anyhow::anyhow!("missing '{k}'"))?;
-        let fp16 = raw_to_fp16_bytes(m.dtype, &store.read_tensor(&k)?)?;
+            .ok_or_else(|| anyhow::anyhow!("missing '{k}'"))?
+            .dtype;
+        store.read_tensor_into(&k, scratch)?;
+        let fp16 = raw_to_fp16_bytes(dt, scratch)?;
         dst[layout.off4..layout.off4 + inter_bytes]
             .copy_from_slice(&fp16[i0 * 2..i0 * 2 + inter_bytes]);
     }
@@ -229,10 +260,12 @@ pub fn pack_exl3_expert_slab_into(
     // 6. w2_svh [0..H] into off5
     {
         let k = format!("{ep}.w2.svh");
-        let m = store
+        let dt = store
             .meta(&k)
-            .ok_or_else(|| anyhow::anyhow!("missing '{k}'"))?;
-        let fp16 = raw_to_fp16_bytes(m.dtype, &store.read_tensor(&k)?)?;
+            .ok_or_else(|| anyhow::anyhow!("missing '{k}'"))?
+            .dtype;
+        store.read_tensor_into(&k, scratch)?;
+        let fp16 = raw_to_fp16_bytes(dt, scratch)?;
         dst[layout.off5..layout.off5 + h_bytes].copy_from_slice(&fp16[..h_bytes]);
     }
     Ok(())

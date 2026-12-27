@@ -68,7 +68,7 @@ pub use exl3::{
 };
 pub use exl3_slab::{
     Exl3SlabLayout, Exl3TierPlan, compute_exl3_global_tier_plan, h128_tp_bounds,
-    pack_exl3_expert_slab_into,
+    pack_exl3_expert_slab_into, pack_exl3_expert_slab_with_scratch,
 };
 pub use format::{
     ONECW_DATA_ALIGN, ONECW_FLAG_QPN2_PREPACKED, ONECW_FLAG_REPLICATED_OMITTED, ONECW_HEADER_BYTES,

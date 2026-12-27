@@ -565,17 +565,44 @@ impl DeepseekV41Rank {
         ops_mem::memset_async(out_fp32_ptr, 0, n * h * 4, stream)?;
         if !hot_slots.is_empty() {
             let (tile_slot, tile_m, tile_routes, max_m) = build_decode_tiles(&hot_slots);
-            let num_routes = hot_slots.len() as i32;
-            let num_tiles = tile_slot.len() as i32;
-            bank.d_route_slots
-                .copy_from_host_slice(&hot_slots, stream)?;
-            bank.d_route_tokens
-                .copy_from_host_slice(&hot_toks, stream)?;
-            bank.d_route_weights.copy_from_host_slice(&hot_ws, stream)?;
-            bank.d_tile_slot.copy_from_host_slice(&tile_slot, stream)?;
-            bank.d_tile_m.copy_from_host_slice(&tile_m, stream)?;
-            bank.d_tile_routes
-                .copy_from_host_slice(&tile_routes, stream)?;
+            let num_routes = hot_slots.len();
+            let num_tiles = tile_slot.len();
+            bank.h_route_slots.as_mut_slice()[..num_routes].copy_from_slice(&hot_slots);
+            bank.h_route_tokens.as_mut_slice()[..num_routes].copy_from_slice(&hot_toks);
+            bank.h_route_weights.as_mut_slice()[..num_routes].copy_from_slice(&hot_ws);
+            bank.h_tile_slot.as_mut_slice()[..num_tiles].copy_from_slice(&tile_slot);
+            bank.h_tile_m.as_mut_slice()[..num_tiles].copy_from_slice(&tile_m);
+            bank.h_tile_routes.as_mut_slice()[..tile_routes.len()].copy_from_slice(&tile_routes);
+            ops_mem::memcpy_h2d_slice_async(
+                DeviceMutPtr::from_buf(&bank.d_route_slots),
+                &bank.h_route_slots.as_slice()[..num_routes],
+                stream,
+            )?;
+            ops_mem::memcpy_h2d_slice_async(
+                DeviceMutPtr::from_buf(&bank.d_route_tokens),
+                &bank.h_route_tokens.as_slice()[..num_routes],
+                stream,
+            )?;
+            ops_mem::memcpy_h2d_slice_async(
+                DeviceMutPtr::from_buf(&bank.d_route_weights),
+                &bank.h_route_weights.as_slice()[..num_routes],
+                stream,
+            )?;
+            ops_mem::memcpy_h2d_slice_async(
+                DeviceMutPtr::from_buf(&bank.d_tile_slot),
+                &bank.h_tile_slot.as_slice()[..num_tiles],
+                stream,
+            )?;
+            ops_mem::memcpy_h2d_slice_async(
+                DeviceMutPtr::from_buf(&bank.d_tile_m),
+                &bank.h_tile_m.as_slice()[..num_tiles],
+                stream,
+            )?;
+            ops_mem::memcpy_h2d_slice_async(
+                DeviceMutPtr::from_buf(&bank.d_tile_routes),
+                &bank.h_tile_routes.as_slice()[..tile_routes.len()],
+                stream,
+            )?;
 
             let layer = &bank.layers[local_layer];
             let split_k = if num_tokens <= 8 { 2 } else { 1 };
@@ -593,8 +620,8 @@ impl DeepseekV41Rank {
                 ws_x_rot_fp16: DeviceMutPtr::from_buf(&bank.d_ws_x_rot),
                 ws_partial_fp32: DeviceMutPtr::from_buf(&bank.d_ws_partial),
                 ws_inter_rot_fp16: DeviceMutPtr::from_buf(&bank.d_ws_inter_rot),
-                num_routes,
-                num_tiles,
+                num_routes: num_routes as i32,
+                num_tiles: num_tiles as i32,
                 max_m,
                 geom: layer.geom,
                 split_k,
