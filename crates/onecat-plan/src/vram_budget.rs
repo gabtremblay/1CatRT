@@ -439,6 +439,7 @@ pub(crate) fn bytes_per_linear_param(model_cfg: &ModelConfig) -> f64 {
         QuantScheme::Awq | QuantScheme::Gptq | QuantScheme::W4A16 | QuantScheme::GgufNative => {
             bits_or(0.5625_f64)
         }
+        QuantScheme::Exl3 => bits_or(0.375_f64),
         QuantScheme::W8A16 => bits_or(1.03125_f64),
         QuantScheme::Fp8Block => 1.02_f64,
         QuantScheme::Fp16 => 2.0_f64,
@@ -493,8 +494,14 @@ fn compute_generic_vram_budget(
     let full_kv_dim = (model_cfg.num_key_value_heads * model_cfg.head_dim) as f64;
     let full_params_per_layer = h * (q_mult * full_q_dim + 2.0 * full_kv_dim + full_q_dim);
     let mlp_params_per_layer = if model_cfg.num_experts > 0 {
-        (model_cfg.num_experts as f64) * 3.0 * h * (model_cfg.moe_intermediate_size as f64)
-            + 3.0 * h * (model_cfg.shared_expert_intermediate_size as f64)
+        if model_cfg.quant_scheme == QuantScheme::Exl3 {
+            // EXL3 routed experts live in a dynamically sized tiered VRAM+RAM bank;
+            // only the dense shared expert resides in the static .1cw weight arena.
+            3.0 * h * (model_cfg.shared_expert_intermediate_size as f64)
+        } else {
+            (model_cfg.num_experts as f64) * 3.0 * h * (model_cfg.moe_intermediate_size as f64)
+                + 3.0 * h * (model_cfg.shared_expert_intermediate_size as f64)
+        }
     } else {
         3.0 * h * (model_cfg.intermediate_size as f64)
     };

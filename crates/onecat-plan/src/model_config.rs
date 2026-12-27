@@ -61,6 +61,7 @@ pub enum QuantScheme {
     W4A16,
     W8A16,
     GgufNative,
+    Exl3,
 }
 
 impl QuantScheme {
@@ -75,6 +76,7 @@ impl QuantScheme {
             Self::W4A16 => "w4a16",
             Self::W8A16 => "w8a16",
             Self::GgufNative => "gguf_native",
+            Self::Exl3 => "exl3",
         }
     }
 }
@@ -626,26 +628,18 @@ fn detect_quant_scheme(root: &Value, text: &Value) -> (QuantScheme, f32) {
     let bits = qc.get("bits").and_then(Value::as_u64);
     let avg_bpw = qc
         .get("avg_bits_per_weight")
+        .or_else(|| qc.get("avg_bits"))
         .and_then(Value::as_f64)
         .map(|v| v as f32)
         .filter(|&v| v > 0.0);
 
     match method.as_str() {
+        "exl3" => return (QuantScheme::Exl3, avg_bpw.unwrap_or(3.0)),
         "gguf" => return (QuantScheme::GgufNative, avg_bpw.unwrap_or(4.5)),
-        "awq" => {
-            return if bits == Some(8) {
-                (QuantScheme::W8A16, 8.25)
-            } else {
-                (QuantScheme::Awq, 4.25)
-            };
-        }
-        "gptq" | "gptq_v2" | "gptq_marlin" => {
-            return if bits == Some(8) {
-                (QuantScheme::W8A16, 8.25)
-            } else {
-                (QuantScheme::Gptq, 4.25)
-            };
-        }
+        "awq" if bits == Some(8) => return (QuantScheme::W8A16, 8.25),
+        "awq" => return (QuantScheme::Awq, 4.25),
+        "gptq" | "gptq_v2" | "gptq_marlin" if bits == Some(8) => return (QuantScheme::W8A16, 8.25),
+        "gptq" | "gptq_v2" | "gptq_marlin" => return (QuantScheme::Gptq, 4.25),
         "w4a16" | "int4" => return (QuantScheme::W4A16, 4.25),
         "w8a16" => return (QuantScheme::W8A16, 8.25),
         _ => {}

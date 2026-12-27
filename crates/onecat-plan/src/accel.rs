@@ -93,6 +93,7 @@ pub enum MoeAccelPolicy {
     Mxfp4QpnOverlap,
     MoeWna16Hmma,
     MoeGgufDp4a,
+    MoeExl3Tiered,
     FusedFp8,
     FusedNvfp4,
     None,
@@ -106,6 +107,7 @@ impl MoeAccelPolicy {
             Self::Mxfp4QpnOverlap => "mxfp4_qpn_overlap",
             Self::MoeWna16Hmma => "moe_wna16_hmma",
             Self::MoeGgufDp4a => "moe_gguf_dp4a",
+            Self::MoeExl3Tiered => "moe_exl3_tiered",
             Self::FusedFp8 => "fused_fp8",
             Self::FusedNvfp4 => "fused_nvfp4",
             Self::None => "none",
@@ -398,32 +400,29 @@ fn resolve_gemm(
         ),
         QuantScheme::Mxfp4 => AccelDecision::active(
             GemmAccelPolicy::Fp8Qpn8,
-            format!(
-                "{a} MXFP4 model: FP8 QPN8 for dense MLA/shared projections + cuBLASLt prefill"
-            ),
+            format!("{a} MXFP4 model: FP8 QPN8 dense MLA/shared + cuBLASLt prefill"),
         ),
         QuantScheme::Awq | QuantScheme::Gptq | QuantScheme::W4A16 | QuantScheme::W8A16 => {
+            let q = model_cfg.quant_scheme.as_str();
             if config.repack_qpn2_on_load {
                 AccelDecision::active(
                     GemmAccelPolicy::Wna16QpnHmma,
-                    format!(
-                        "SM70 WNA16 ({}) QPN HMMA884 decode + cuBLASLt FP16 prefill",
-                        model_cfg.quant_scheme.as_str()
-                    ),
+                    format!("SM70 WNA16 ({q}) QPN HMMA884 decode + cuBLASLt FP16 prefill"),
                 )
             } else {
                 AccelDecision::fallback(
                     GemmAccelPolicy::CuBlasLt,
-                    format!(
-                        "repack_qpn2_on_load=false for {}; row-major / cuBLASLt fallback",
-                        model_cfg.quant_scheme.as_str()
-                    ),
+                    format!("repack_qpn2_on_load=false for {q}; row-major / cuBLASLt fallback"),
                 )
             }
         }
         QuantScheme::GgufNative => AccelDecision::active(
             GemmAccelPolicy::GgufDp4a,
             "SM70 native 15-format GGUF __dp4a decode + cuBLASLt FP16 prefill",
+        ),
+        QuantScheme::Exl3 => AccelDecision::active(
+            GemmAccelPolicy::Fp8Qpn8,
+            format!("{a} EXL3 model: FP8 QPN8 dense MLA/shared + tiered EXL3 experts"),
         ),
         QuantScheme::Fp16 if model_cfg.hidden_size.is_multiple_of(64) => AccelDecision::active(
             GemmAccelPolicy::Fp16M8,
@@ -482,25 +481,27 @@ fn resolve_moe(model_cfg: &ModelConfig, ctx: &AccelContext) -> AccelDecision<Moe
             format!("{a} fused FP8 block-128 MoE ({e}E top-{k}; HCX requires TP4 NVLink Qwen4)"),
         ),
         (_, QuantScheme::Awq | QuantScheme::Gptq | QuantScheme::W4A16 | QuantScheme::W8A16) => {
+            let q = model_cfg.quant_scheme.as_str();
             AccelDecision::active(
                 MoeAccelPolicy::MoeWna16Hmma,
-                format!(
-                    "SM70 fused WNA16 ({}) HMMA MoE ({e}E top-{k})",
-                    model_cfg.quant_scheme.as_str()
-                ),
+                format!("SM70 fused WNA16 ({q}) HMMA MoE ({e}E top-{k})"),
             )
         }
         (_, QuantScheme::GgufNative) => AccelDecision::active(
             MoeAccelPolicy::MoeGgufDp4a,
             format!("SM70 fused native GGUF __dp4a MoE ({e}E top-{k})"),
         ),
-        _ => AccelDecision::fallback(
-            MoeAccelPolicy::None,
-            format!(
-                "standard FP16 MoE fallback for quant={}",
-                model_cfg.quant_scheme.as_str()
-            ),
+        (_, QuantScheme::Exl3) => AccelDecision::active(
+            MoeAccelPolicy::MoeExl3Tiered,
+            format!("{a} EXL3 tiered VRAM+RAM GPU-doorbell + AVX-512 MoE ({e}E top-{k})"),
         ),
+        _ => {
+            let q = model_cfg.quant_scheme.as_str();
+            AccelDecision::fallback(
+                MoeAccelPolicy::None,
+                format!("standard FP16 MoE fallback for quant={q}"),
+            )
+        }
     }
 }
 

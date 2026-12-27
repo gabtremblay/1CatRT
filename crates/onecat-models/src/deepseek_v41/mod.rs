@@ -23,6 +23,9 @@ mod engram_host;
 mod engram_io;
 mod engram_mflashkv;
 mod engram_peer;
+mod exl3_bank;
+mod exl3_moe;
+mod exl3_prefill;
 mod forward;
 mod init;
 mod mla;
@@ -219,6 +222,7 @@ pub struct DeepseekV41Rank {
     _owned_bias_vl: Vec<DeviceBuffer>,
     step_image_runs: Vec<(i32, i32, bool)>,
     dsv41_vision: Option<Box<onecat_vision::deepseek_vit::DeepseekV41VisionTower>>,
+    exl3_bank: Option<exl3_bank::Exl3TieredBank>,
 }
 
 impl DeepseekV41Rank {

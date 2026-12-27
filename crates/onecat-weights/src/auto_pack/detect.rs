@@ -14,6 +14,7 @@ use crate::hf_linear::has_linear;
 use crate::pack_dsv41::{
     DsparkPackOptions, Dsv41PackOptions, pack_deepseek_v41_dspark, pack_deepseek_v41_stage,
 };
+use crate::pack_dsv41_exl3::{is_exl3_checkpoint, pack_deepseek_v41_exl3_stage};
 use crate::pack_gemma4::{Gemma4PackOptions, pack_gemma4_to_onecw};
 use crate::pack_glm_loop::{GlmLoopPackOptions, pack_glm_loop_stage};
 use crate::pack_inkling2::{Inkling2PackOptions, pack_inkling2_to_onecw};
@@ -352,6 +353,11 @@ pub(super) fn dispatch_specialized_family(
             dedup_replicated: opts.dedup_replicated,
             ..Dsv41PackOptions::default()
         };
+        if is_exl3_checkpoint(&root) {
+            return Ok(Some(pack_deepseek_v41_exl3_stage(
+                cfg_dir, out_dir, &v41_opts,
+            )?));
+        }
         return Ok(Some(pack_deepseek_v41_stage(cfg_dir, out_dir, &v41_opts)?));
     }
     if arch.contains("muse_glimmer")

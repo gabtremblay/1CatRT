@@ -277,6 +277,25 @@ pub fn pack_slab_d2h(desc: &OnecatMoeExl3SlabTransferDesc, stream: OnecatStream)
     Ok(())
 }
 
+/// Elementwise FP32 in-place accumulation (`dst[i] += src[i]`) for Dual-Lane CPU+GPU merge.
+#[inline]
+pub fn add_fp32_inplace(
+    dst_fp32: DeviceMutPtr,
+    src_fp32: DevicePtr,
+    num_elems: i64,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_moe_exl3_add_fp32_inplace(
+            dst_fp32.as_typed_mut_ptr::<f32>(),
+            src_fp32.as_typed_ptr::<f32>(),
+            num_elems,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 /// Six-tensor device bank pointers for an EXL3 GPU expert slot array.
 #[derive(Copy, Clone, Debug)]
 pub struct Exl3BankPtrs {

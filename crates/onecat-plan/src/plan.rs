@@ -402,6 +402,7 @@ impl SM70ExecutionPlan {
                 }
             }
             QuantScheme::GgufNative => "sm70_gguf_dp4a_decode + cublaslt_fp16_prefill",
+            QuantScheme::Exl3 => "sm70_fp8_qpn8_decode + cublaslt_fp16_prefill",
             QuantScheme::Fp16 => "cublas_fp16_fp32acc",
         };
         if model_cfg.family == ModelFamily::Qwen4Moe
@@ -502,6 +503,7 @@ impl SM70ExecutionPlan {
                     "sm70_moe_fused_wna16"
                 }
                 QuantScheme::GgufNative => "sm70_moe_fused_gguf",
+                QuantScheme::Exl3 => "sm70_moe_exl3_tiered_doorbell",
                 QuantScheme::Fp16 => "sm70_moe_fused_fp16",
             }
         } else {

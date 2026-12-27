@@ -31,7 +31,7 @@ OnecatStatus onecat_moe_exl3_had128_scale(const OnecatMoeExl3Had128Desc* desc,
                                           OnecatStream stream);
 
 typedef struct OnecatMoeExl3ReconstructDesc {
-  void* out_fp16;             // [kb * 16, nb_out * 16] FP16 row-major
+  void* out_fp16;             // [nb_out * 16, kb * 16] FP16 row-major ([N_out, K])
   const uint16_t* trellis;    // [kb, nb_full, 8 * k2] uint16
   int32_t kb;
   int32_t nb_out;
@@ -146,6 +146,10 @@ OnecatStatus onecat_moe_exl3_stage_slab_h2d(
 
 OnecatStatus onecat_moe_exl3_pack_slab_d2h(
     const OnecatMoeExl3SlabTransferDesc* desc, OnecatStream stream);
+
+OnecatStatus onecat_moe_exl3_add_fp32_inplace(
+    float* dst_fp32, const float* src_fp32, int64_t num_elems,
+    OnecatStream stream);
 
 // ---- Zero-Sync GPU-Doorbell (CUDA-Graph Capturable Cold-Expert Overlap) ----
 

@@ -63,6 +63,7 @@ impl DeepseekV41Rank {
         self.step_image_runs.clear();
         self.reset_c2_slots(&input.reset_state_slots, stream)?;
         self.prepare_engram_rows(input, bucket_size, true, stream)?;
+        self.prepare_exl3_for_step(bucket_size, stream)?;
         self.step_io.prepare_decode_graph_replay(
             input,
             bucket_size,
@@ -399,14 +400,14 @@ impl DeepseekV41Rank {
                 && num_tokens <= 24;
             let fuse_moe_ar = fuse_ll_ar_mhc;
             let allow_defer_w2_sg4 = fuse_ll_ar_mhc && num_tokens <= 24;
-            let w2_defer = self.run_moe_block(
+            let w2_defer = self.run_layer_moe(
                 sess,
                 comm,
-                &layer.moe,
-                self.num_experts,
-                self.top_k,
+                li,
                 num_tokens,
                 hidden_elems,
+                li + 1 == end_clamped && self.is_last_stage(),
+                logit_token_indices,
                 fuse_moe_ar,
                 allow_defer_w2_sg4,
                 stream,
@@ -549,6 +550,7 @@ impl ModelRunner for DeepseekV41Rank {
         // Overlap CPU Engram pread with Layer 0 GPU compute during eager prefill (M > 32)!
         let async_engram = input.num_tokens > 32;
         self.prepare_engram_rows(input, input.num_tokens as usize, async_engram, stream)?;
+        self.prepare_exl3_for_step(input.num_tokens as usize, stream)?;
         self.step_io.upload_step(input, |s| s, stream)
     }
 
@@ -587,6 +589,7 @@ impl ModelRunner for DeepseekV41Rank {
         self.step_image_runs.clear();
         self.reset_c2_slots(&input.reset_state_slots, stream)?;
         self.prepare_engram_rows(input, bucket_size, false, stream)?;
+        self.prepare_exl3_for_step(bucket_size, stream)?;
         self.step_io.prepare_decode_graph_replay(
             input,
             bucket_size,

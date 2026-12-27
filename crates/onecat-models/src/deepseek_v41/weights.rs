@@ -299,23 +299,60 @@ pub(super) fn bind_stage_layers(
         } else {
             None
         };
-        let (w13_meta, w13_codes_raw) = arena.get(&format!("{lp}.ffn.experts.w13.weight"))?;
-        let w13_codes = DevicePtr::from_raw(w13_codes_raw);
-        let w13_scales = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w13.scale"))?.1);
-        let w2_codes = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w2.weight"))?.1);
-        let w2_scales = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w2.scale"))?.1);
-        let can_qpn = w13_meta.layout == OnecatQuantLayout::ONECAT_LAYOUT_MXFP4_V41
-            && (hidden_size % 64) == 0
-            && (moe_inter_local % 32) == 0;
-        let w13_gscales = if can_qpn {
-            sess.alloc_buffer((num_experts as usize) * 4)?
+        let (
+            w13_codes,
+            w13_scales,
+            w13_gscales,
+            w2_codes,
+            w2_scales,
+            w2_gscales,
+            can_qpn,
+            moe_layout,
+        ) = if let Some((w13_meta, w13_codes_raw)) =
+            arena.get_opt(&format!("{lp}.ffn.experts.w13.weight"))
+        {
+            let w13_codes = DevicePtr::from_raw(w13_codes_raw);
+            let w13_scales =
+                DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w13.scale"))?.1);
+            let w2_codes =
+                DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w2.weight"))?.1);
+            let w2_scales =
+                DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w2.scale"))?.1);
+            let can_qpn = w13_meta.layout == OnecatQuantLayout::ONECAT_LAYOUT_MXFP4_V41
+                && (hidden_size % 64) == 0
+                && (moe_inter_local % 32) == 0;
+            let w13_gscales = sess.alloc_buffer(if can_qpn {
+                (num_experts as usize) * 4
+            } else {
+                0
+            })?;
+            let w2_gscales = sess.alloc_buffer(if can_qpn {
+                (num_experts as usize) * 4
+            } else {
+                0
+            })?;
+            (
+                w13_codes,
+                w13_scales,
+                w13_gscales,
+                w2_codes,
+                w2_scales,
+                w2_gscales,
+                can_qpn,
+                w13_meta.layout,
+            )
         } else {
-            sess.alloc_buffer(0)?
-        };
-        let w2_gscales = if can_qpn {
-            sess.alloc_buffer((num_experts as usize) * 4)?
-        } else {
-            sess.alloc_buffer(0)?
+            // Hybrid EXL3 mode: routed experts live in per-rank `Exl3TieredBank`.
+            (
+                DevicePtr::null(),
+                DevicePtr::null(),
+                sess.alloc_buffer(0)?,
+                DevicePtr::null(),
+                DevicePtr::null(),
+                sess.alloc_buffer(0)?,
+                false,
+                OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR,
+            )
         };
 
         let moe = MoeWeights {
@@ -329,7 +366,7 @@ pub(super) fn bind_stage_layers(
             w2_scales,
             w2_gscales,
             qpn_prepacked: can_qpn,
-            moe_layout: w13_meta.layout,
+            moe_layout,
             shared_gate_up: LinearWeight::resolve(
                 arena,
                 &format!("{lp}.ffn.shared_experts.gate_up_proj"),

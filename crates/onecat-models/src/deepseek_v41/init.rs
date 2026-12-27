@@ -104,7 +104,11 @@ impl DeepseekV41Rank {
         let gate_0 = LinearWeight::resolve(&arena, &format!("{first_lp}.ffn.gate"))?;
         let sh_down_0 =
             LinearWeight::resolve(&arena, &format!("{first_lp}.ffn.shared_experts.down_proj"))?;
-        let (w13_meta_0, _) = arena.get(&format!("{first_lp}.ffn.experts.w13.weight"))?;
+        let w13_meta_0 = arena
+            .get_opt(&format!("{first_lp}.ffn.experts.w13.weight"))
+            .map(|(m, _)| m);
+        let is_exl3_hybrid =
+            w13_meta_0.is_none() || model_cfg.quant_scheme == onecat_plan::QuantScheme::Exl3;
 
         let hidden_size = wq_a_0.in_features();
         let q_lora_rank = wq_a_0.out_features();
@@ -128,8 +132,11 @@ impl DeepseekV41Rank {
         } else {
             6
         };
-        let moe_inter_local = if w13_meta_0.shape.len() >= 2 {
-            (w13_meta_0.shape[1] / 2) as i32
+        let moe_inter_local = if let Some(m) = w13_meta_0.filter(|m| m.shape.len() >= 2) {
+            (m.shape[1] / 2) as i32
+        } else if is_exl3_hybrid && model_cfg.moe_intermediate_size.is_multiple_of(128) {
+            let b = onecat_weights::h128_tp_bounds(model_cfg.moe_intermediate_size, tp_size)?;
+            (b[rank].1 - b[rank].0) as i32
         } else {
             (model_cfg.moe_intermediate_size / tp_size).max(1) as i32
         };
@@ -280,16 +287,9 @@ impl DeepseekV41Rank {
         let d_q_full = sess.alloc_buffer(max_step_tokens * (q_flat_dim as usize) * 2)?;
         let d_kv_latent = sess.alloc_buffer(max_step_tokens * (kv_lora_rank as usize) * 2)?;
         let d_comp_latent = sess.alloc_buffer(max_step_tokens * (kv_lora_rank as usize) * 2)?;
-        let d_c2_kv_fp32 = if num_c2_states > 0 {
-            sess.alloc_buffer(max_step_tokens * 512 * 4)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
-        let d_c2_score_fp32 = if num_c2_states > 0 {
-            sess.alloc_buffer(max_step_tokens * 512 * 4)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
+        let alloc_if = |cond: bool, bytes: usize| sess.alloc_buffer(if cond { bytes } else { 0 });
+        let d_c2_kv_fp32 = alloc_if(num_c2_states > 0, max_step_tokens * 512 * 4)?;
+        let d_c2_score_fp32 = alloc_if(num_c2_states > 0, max_step_tokens * 512 * 4)?;
         let max_verify_tokens =
             (max_batch * DSPARK_VERIFY_K).max(DSPARK_MAX_DRAFT_BATCH * DSPARK_BLOCK_SIZE);
         let mut c2_verify_hists = Vec::with_capacity(num_c2_states);
@@ -312,47 +312,24 @@ impl DeepseekV41Rank {
         let has_any_indexer = layers.iter().any(|l| l.indexer.is_some());
         let idx_q_row = (local_idx_heads as usize) * (idx_dim as usize) * 2;
         let idx_qw_row = idx_q_row + (local_idx_heads as usize) * 4;
-        let d_idx_q = if has_any_indexer {
-            sess.alloc_buffer(max_step_tokens * idx_qw_row)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
+        let d_idx_q = alloc_if(has_any_indexer, max_step_tokens * idx_qw_row)?;
         let d_idx_k = sess.alloc_buffer(max_step_tokens * (idx_dim as usize) * 2)?;
-        let d_idx_q_weights = if has_any_indexer {
-            sess.alloc_buffer(max_step_tokens * (local_idx_heads as usize) * 4)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
-        let d_idx_q_ag = if has_any_indexer && dcp_size > 1 {
-            sess.alloc_buffer(dcp_size * idx_score_chunk_rows * idx_qw_row)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
-        let d_idx_w_ag = if has_any_indexer && dcp_size > 1 {
-            sess.alloc_buffer(dcp_size * idx_score_chunk_rows * (local_idx_heads as usize) * 4)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
-        let d_idx_scores = if has_any_indexer {
-            sess.alloc_buffer(idx_score_buf_elems * 2)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
-        let d_idx_blk_max = if has_any_indexer {
-            sess.alloc_buffer((idx_score_buf_elems / 8) * 2)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
-        let d_idx_owned_lb = if has_any_indexer {
-            sess.alloc_buffer(max_batch * max_blocks_per_seq_cap * 4)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
-        let d_idx_owned_counts = if has_any_indexer {
-            sess.alloc_buffer(max_batch * 4)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
+        let d_idx_q_weights = alloc_if(
+            has_any_indexer,
+            max_step_tokens * (local_idx_heads as usize) * 4,
+        )?;
+        let d_idx_q_ag = alloc_if(
+            has_any_indexer && dcp_size > 1,
+            dcp_size * idx_score_chunk_rows * idx_qw_row,
+        )?;
+        let d_idx_w_ag = alloc_if(
+            has_any_indexer && dcp_size > 1,
+            dcp_size * idx_score_chunk_rows * (local_idx_heads as usize) * 4,
+        )?;
+        let d_idx_scores = alloc_if(has_any_indexer, idx_score_buf_elems * 2)?;
+        let d_idx_blk_max = alloc_if(has_any_indexer, (idx_score_buf_elems / 8) * 2)?;
+        let d_idx_owned_lb = alloc_if(has_any_indexer, max_batch * max_blocks_per_seq_cap * 4)?;
+        let d_idx_owned_counts = alloc_if(has_any_indexer, max_batch * 4)?;
         let max_topk_pairs = (DSV41_CAND_TOPK_BLOCKS as usize).max(idx_topk as usize);
         let d_idx_pairs_local = if has_any_indexer && dcp_size > 1 {
             sess.alloc_buffer(idx_score_chunk_rows * max_topk_pairs * 8)?
@@ -534,8 +511,23 @@ impl DeepseekV41Rank {
             stream,
         )?;
 
-        // Size prefix snapshot slots dynamically from post-load free VRAM before INT8 KV.
-        let headroom_bytes: u64 = if has_lm_head {
+        let exl3_bank = super::exl3_prefill::maybe_load_exl3_bank(
+            is_exl3_hybrid,
+            sess,
+            model_cfg,
+            rank,
+            tp_size,
+            start_layer,
+            end_layer,
+            hidden_size,
+            num_experts,
+            top_k,
+            max_step_tokens,
+            stream,
+        )?;
+        let headroom_bytes: u64 = if exl3_bank.is_some() {
+            1_610_612_736
+        } else if has_lm_head {
             5_368_709_120
         } else {
             2_147_483_648
@@ -794,6 +786,7 @@ impl DeepseekV41Rank {
             _owned_bias_vl: owned_bias_vl,
             step_image_runs: Vec::new(),
             dsv41_vision,
+            exl3_bank,
         })
     }
 }

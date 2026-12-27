@@ -132,7 +132,7 @@ __global__ __launch_bounds__(256) void reconstruct_inner_fp16_kernel(
   const int bn = bn_base + warp_id;
 
   __shared__ uint32_t s_packed[8][WORDS];
-  __shared__ half2 s_tile[16][8][8];
+  __shared__ half2 s_tile_t[8][16][8];
 
   if (bn < nb_out) {
     const uint16_t* tile_u16 =
@@ -148,34 +148,21 @@ __global__ __launch_bounds__(256) void reconstruct_inner_fp16_kernel(
     half2 f00, f01, f10, f11;
     dq8_mul1<K2>(s_packed[warp_id], meta, f00, f01, f10, f11);
 
-    const half2 n0 = __shfl_down_sync(0xffffffffu, f00, 4, 32);
-    const half2 n1 = __shfl_down_sync(0xffffffffu, f01, 4, 32);
-    const half2 n2 = __shfl_down_sync(0xffffffffu, f10, 4, 32);
-    const half2 n3 = __shfl_down_sync(0xffffffffu, f11, 4, 32);
+    const int col0 = lane >> 2;
+    const int col1 = col0 + 8;
+    const int r2 = lane & 3;
+    s_tile_t[warp_id][col0][r2] = f00;
+    s_tile_t[warp_id][col0][r2 + 4] = f01;
+    s_tile_t[warp_id][col1][r2] = f10;
+    s_tile_t[warp_id][col1][r2 + 4] = f11;
+    __syncwarp();
 
-    if ((lane & 4) == 0) {
-      const int r0 = (lane & 3) << 1;
-      const int c0 = lane >> 3;
-      s_tile[r0][warp_id][c0] = __halves2half2(__low2half(f00), __low2half(n0));
-      s_tile[r0 + 1][warp_id][c0] = __halves2half2(__high2half(f00), __high2half(n0));
-      s_tile[r0 + 8][warp_id][c0] = __halves2half2(__low2half(f01), __low2half(n1));
-      s_tile[r0 + 9][warp_id][c0] = __halves2half2(__high2half(f01), __high2half(n1));
-      s_tile[r0][warp_id][c0 + 4] = __halves2half2(__low2half(f10), __low2half(n2));
-      s_tile[r0 + 1][warp_id][c0 + 4] = __halves2half2(__high2half(f10), __high2half(n2));
-      s_tile[r0 + 8][warp_id][c0 + 4] = __halves2half2(__low2half(f11), __low2half(n3));
-      s_tile[r0 + 9][warp_id][c0 + 4] = __halves2half2(__high2half(f11), __high2half(n3));
-    }
-  }
-  __syncthreads();
-
-  const int r = tid >> 4;
-  const int c = tid & 15;
-  const int tile_in_blk = c >> 1;
-  if (bn_base + tile_in_blk < nb_out) {
-    const int4* src_i4 = reinterpret_cast<const int4*>(s_tile);
+    const int col = lane >> 1;
+    const int half_k = lane & 1;
+    const int4 val = reinterpret_cast<const int4*>(&s_tile_t[warp_id][col][half_k * 4])[0];
     int4* dst_i4 = reinterpret_cast<int4*>(out_fp16) +
-                   (static_cast<int64_t>(bk * 16 + r) * nb_out + bn_base) * 2 + c;
-    *dst_i4 = src_i4[tid];
+                   (static_cast<int64_t>(bn * 16 + col) * kb + bk) * 2 + half_k;
+    *dst_i4 = val;
   }
 }
 
@@ -1008,6 +995,33 @@ OnecatStatus onecat_moe_exl3_pack_slab_d2h(
   if (st != ONECAT_OK) return st;
 
   ONECAT_CUDA_CHECK(cudaMemcpyAsync(desc->host_slab, g_ptr, total, cudaMemcpyDeviceToHost, cs));
+  return ONECAT_OK;
+}
+
+__global__ void exl3_add_fp32_inplace_kernel(
+    float* __restrict__ dst, const float* __restrict__ src, int64_t n) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < n) {
+    dst[idx] += src[idx];
+  }
+}
+
+OnecatStatus onecat_moe_exl3_add_fp32_inplace(
+    float* dst_fp32, const float* src_fp32, int64_t num_elems,
+    OnecatStream stream) {
+  if (num_elems <= 0) return ONECAT_OK;
+  if (!dst_fp32 || !src_fp32) {
+    onecat::detail::set_last_error("onecat_moe_exl3_add_fp32_inplace: null pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice sd(onecat::detail::unwrap_stream_device(stream));
+  ONECAT_CUDA_CHECK(sd.err);
+  cudaStream_t cs = onecat::detail::unwrap_stream(stream);
+  constexpr int kThreads = 256;
+  const int blocks = static_cast<int>((num_elems + kThreads - 1) / kThreads);
+  exl3_add_fp32_inplace_kernel<<<blocks, kThreads, 0, cs>>>(dst_fp32, src_fp32, num_elems);
+  ONECAT_CUDA_CHECK(cudaGetLastError());
   return ONECAT_OK;
 }
 
