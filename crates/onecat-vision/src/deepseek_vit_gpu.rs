@@ -3,9 +3,10 @@
 // 1Cat-vLLM 2.3.0 — Pure-SM70 GPU DeepSeek-V4.1 32-Layer FP32-Residual ViT + 3x3 Aligner
 // (ZERO unsafe; reuses `onecat-ops::{linear, mhc, norm_hc, tensor, vision}` directly).
 
-use std::collections::VecDeque;
-use std::path::Path;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anyhow::{Context, Result, bail};
 use onecat_ops::linear as ops_linear;
@@ -29,6 +30,15 @@ use super::{DeepseekV41VisionConfig, prepare_deepseek_v41_patches, unfold_channe
 
 const DSV41_VISION_CACHE_CAP: usize = 16;
 
+type VisionHostCache = Mutex<HashMap<PathBuf, Weak<Dsv41VisionHostWeights>>>;
+static DSV41_VISION_HOST_CACHE: OnceLock<VisionHostCache> = OnceLock::new();
+
+fn vision_resident_requested() -> bool {
+    std::env::var("ONECAT_VISION_RESIDENT")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
 struct Dsv41Linear {
     weight: DeviceBuffer,
     bias: Option<DeviceBuffer>,
@@ -45,6 +55,53 @@ struct Dsv41VitBlock {
     mlp_w2: Dsv41Linear,
 }
 
+struct Dsv41VisionGpuWeights {
+    patch_proj: Dsv41Linear,
+    blocks: Vec<Dsv41VitBlock>,
+    final_norm_w: DeviceBuffer,
+    aligner_w1: Dsv41Linear,
+    aligner_w2: Dsv41Linear,
+    image_start: DeviceBuffer,
+    image_end: DeviceBuffer,
+    image_newline: DeviceBuffer,
+}
+
+struct Dsv41HostLinear {
+    weight: Vec<u8>,
+    bias: Option<Vec<u8>>,
+    out_features: i32,
+    in_features: i32,
+}
+
+struct Dsv41HostVitBlock {
+    norm1_w: Vec<u8>,
+    wqkv: Dsv41HostLinear,
+    wo: Dsv41HostLinear,
+    norm2_w: Vec<u8>,
+    mlp_w1: Dsv41HostLinear,
+    mlp_w2: Dsv41HostLinear,
+}
+
+struct Dsv41VisionHostWeights {
+    patch_proj: Dsv41HostLinear,
+    blocks: Vec<Dsv41HostVitBlock>,
+    final_norm_w: Vec<u8>,
+    aligner_w1: Dsv41HostLinear,
+    aligner_w2: Dsv41HostLinear,
+    image_start: Vec<u8>,
+    image_end: Vec<u8>,
+    image_newline: Vec<u8>,
+    total_bytes: usize,
+}
+
+enum Dsv41VisionWeights {
+    /// Default: 0 MiB permanent VRAM; one process-shared host-RAM copy across TP ranks, streamed
+    /// to SM70 GPU layer-by-layer into ephemeral scratch buffers only when encoding an image.
+    HostStreamed(Arc<Dsv41VisionHostWeights>),
+    /// Opt-in (`ONECAT_VISION_RESIDENT=1`): permanent FP16 weights resident in GPU VRAM.
+    GpuResident(Box<Dsv41VisionGpuWeights>),
+}
+
 /// One multimodal item to encode and scatter into DeepSeek-V4.1 Stage-0 text embeddings.
 pub struct DeepseekV41VisionWork<'a> {
     pub image: &'a RgbImage,
@@ -55,14 +112,7 @@ pub struct DeepseekV41VisionWork<'a> {
 /// Pure-SM70 GPU DeepSeek-V4.1 Vision Tower (`vision.*` + `aligner.*` + learned delimiters).
 pub struct DeepseekV41VisionTower {
     pub cfg: DeepseekV41VisionConfig,
-    patch_proj: Dsv41Linear,
-    blocks: Vec<Dsv41VitBlock>,
-    final_norm_w: DeviceBuffer,
-    aligner_w1: Dsv41Linear,
-    aligner_w2: Dsv41Linear,
-    image_start: DeviceBuffer,
-    image_end: DeviceBuffer,
-    image_newline: DeviceBuffer,
+    weights: Dsv41VisionWeights,
     // Small host-RAM LRU cache of encoded `[num_tokens, text_hidden]` FP16 spans keyed by content_hash.
     span_cache: VecDeque<(u64, usize, Vec<u16>)>,
 }
@@ -70,6 +120,10 @@ pub struct DeepseekV41VisionTower {
 impl DeepseekV41VisionTower {
     /// Auto-loads DeepSeek-V4.1 vision weights directly from HuggingFace `model_dir` safetensors
     /// when `config.json` specifies `deepseek_v41_vision` and `vision.patch_embed.proj.weight` exists.
+    ///
+    /// By default weights stay in a single process-shared host-RAM copy (`0 MiB` permanent VRAM)
+    /// and stream to SM70 GPU on demand when an image arrives. Set `ONECAT_VISION_RESIDENT=1` to
+    /// pin the ~926 MiB FP16 weights in VRAM per rank instead.
     pub fn try_load_from_model_dir(
         sess: &Session,
         model_dir: &Path,
@@ -102,84 +156,36 @@ impl DeepseekV41VisionTower {
             return Ok(None);
         }
 
-        let dim = cfg.hidden_size as i32;
-        let inter = cfg.intermediate_size as i32;
-        let patch_dim = (3 * cfg.patch_size * cfg.patch_size) as i32;
-        let align_in = (cfg.hidden_size * cfg.downsample_ratio * cfg.downsample_ratio) as i32;
-        let text_h = cfg.text_hidden_size as i32;
+        let weights = if vision_resident_requested() {
+            let gpu_w = load_gpu_weights(sess, &sf, &cfg, stream)?;
+            info!(
+                layers = cfg.num_hidden_layers,
+                dim = cfg.hidden_size,
+                heads = cfg.num_attention_heads,
+                patch_size = cfg.patch_size,
+                downsample_ratio = cfg.downsample_ratio,
+                text_hidden = cfg.text_hidden_size,
+                "loaded GPU-resident pure-SM70 DeepSeek-V4.1 Vision Tower (ONECAT_VISION_RESIDENT=1)"
+            );
+            Dsv41VisionWeights::GpuResident(Box::new(gpu_w))
+        } else {
+            let host_w = load_or_share_host_weights(model_dir, &sf, &cfg)?;
+            info!(
+                layers = cfg.num_hidden_layers,
+                dim = cfg.hidden_size,
+                heads = cfg.num_attention_heads,
+                patch_size = cfg.patch_size,
+                downsample_ratio = cfg.downsample_ratio,
+                text_hidden = cfg.text_hidden_size,
+                host_mib = host_w.total_bytes / (1024 * 1024),
+                "loaded RAM-offloaded DeepSeek-V4.1 Vision Tower (0 MiB permanent VRAM, on-demand SM70 GPU streaming)"
+            );
+            Dsv41VisionWeights::HostStreamed(host_w)
+        };
 
-        let patch_proj = load_linear(
-            sess,
-            &sf,
-            "vision.patch_embed.proj",
-            dim,
-            patch_dim,
-            true,
-            stream,
-        )?;
-        let mut blocks = Vec::with_capacity(cfg.num_hidden_layers);
-        for i in 0..cfg.num_hidden_layers {
-            let bp = format!("vision.blocks.{i}");
-            blocks.push(Dsv41VitBlock {
-                norm1_w: load_fp16_buf(sess, &sf, &format!("{bp}.norm1.weight"), stream)?,
-                wqkv: load_linear(
-                    sess,
-                    &sf,
-                    &format!("{bp}.attn.wqkv"),
-                    3 * dim,
-                    dim,
-                    true,
-                    stream,
-                )?,
-                wo: load_linear(sess, &sf, &format!("{bp}.attn.wo"), dim, dim, true, stream)?,
-                norm2_w: load_fp16_buf(sess, &sf, &format!("{bp}.norm2.weight"), stream)?,
-                mlp_w1: load_linear(
-                    sess,
-                    &sf,
-                    &format!("{bp}.mlp.w1"),
-                    2 * inter,
-                    dim,
-                    false,
-                    stream,
-                )?,
-                mlp_w2: load_linear(
-                    sess,
-                    &sf,
-                    &format!("{bp}.mlp.w2"),
-                    dim,
-                    inter,
-                    false,
-                    stream,
-                )?,
-            });
-        }
-        let final_norm_w = load_fp16_buf(sess, &sf, "vision.norm.weight", stream)?;
-        let aligner_w1 = load_linear(sess, &sf, "aligner.w1", text_h, align_in, true, stream)?;
-        let aligner_w2 = load_linear(sess, &sf, "aligner.w2", text_h, text_h, true, stream)?;
-        let image_start = load_fp16_buf(sess, &sf, "image_start", stream)?;
-        let image_end = load_fp16_buf(sess, &sf, "image_end", stream)?;
-        let image_newline = load_fp16_buf(sess, &sf, "image_newline", stream)?;
-        ops_mem::stream_sync(stream)?;
-
-        info!(
-            layers = cfg.num_hidden_layers,
-            dim = cfg.hidden_size,
-            heads = cfg.num_attention_heads,
-            patch_size = cfg.patch_size,
-            downsample_ratio = cfg.downsample_ratio,
-            text_hidden = cfg.text_hidden_size,
-            "loaded pure-SM70 DeepSeek-V4.1 Vision Tower (FP32 residual + 3x3 aligner)"
-        );
         Ok(Some(Self {
             cfg,
-            patch_proj,
-            blocks,
-            final_norm_w,
-            aligner_w1,
-            aligner_w2,
-            image_start,
-            image_end,
-            image_newline,
+            weights,
             span_cache: VecDeque::with_capacity(DSV41_VISION_CACHE_CAP),
         }))
     }
@@ -268,9 +274,9 @@ impl DeepseekV41VisionTower {
         let inter = self.cfg.intermediate_size;
         let text_h = self.cfg.text_hidden_size;
 
-        // Upload patches, 2D RoPE tables, cu_seqlens, and constant identity mHC mixers for FP32 residual.
-        let d_patches = sess.alloc_buffer(prep.patches_fp16.len() * 2)?;
-        d_patches.copy_from_host_slice(&prep.patches_fp16, stream)?;
+        // Upload patches, run patch embedding -> FP32 4-stream residual, then release `d_patches`
+        // before allocating layer scratch so peak transient VRAM stays well below 350 MiB even at
+        // max 1024-token (9216-patch) image resolution.
         let d_cos = sess.alloc_buffer(prep.cos_f32.len() * 4)?;
         d_cos.copy_from_host_slice(&prep.cos_f32, stream)?;
         let d_sin = sess.alloc_buffer(prep.sin_f32.len() * 4)?;
@@ -293,194 +299,375 @@ impl DeepseekV41VisionTower {
         let d_comb = sess.alloc_buffer(n * 16 * 4)?;
         d_comb.copy_from_host_slice(&comb_host, stream)?;
 
-        // Ephemeral FP32 4-stream residual (stream 0 carries exact FP32 residual) + FP16 layer scratch.
+        // Ephemeral FP32 4-stream residual (stream 0 carries exact FP32 residual) + single FP16
+        // norm/block-output buffer (`d_norm`). Attention (`qkv`, `q`, `k`, `v`, `attn_o`) and
+        // token-chunked SwiGLU MLP (`mlp_gu`, `mlp_mid`) share one aliased `d_scratch` buffer,
+        // cutting peak ViT VRAM by ~40% (~477 MiB -> ~284 MiB at 9216 patches).
         let d_x_fp32 = sess.alloc_buffer(n * 4 * dim * 4)?;
         let d_norm = sess.alloc_buffer(n * dim * 2)?;
-        let d_qkv = sess.alloc_buffer(n * 3 * dim * 2)?;
-        let d_q = sess.alloc_buffer(n * dim * 2)?;
-        let d_k = sess.alloc_buffer(n * dim * 2)?;
-        let d_v = sess.alloc_buffer(n * dim * 2)?;
-        let d_attn_o = sess.alloc_buffer(n * dim * 2)?;
-        let d_sub_out = sess.alloc_buffer(n * dim * 2)?;
-        let d_mlp_gu = sess.alloc_buffer(n * 2 * inter * 2)?;
-        let d_mlp_mid = sess.alloc_buffer(n * inter * 2)?;
-
-        // 1. Patch embedding -> FP32 stream 0.
-        run_linear(
-            sess,
-            &self.patch_proj,
-            DevicePtr::from_buf(&d_patches),
-            DeviceMutPtr::from_buf(&d_sub_out),
-            n_i32,
-            stream,
-        )?;
-        ops_mhc::hc_init_fp32(
-            DevicePtr::from_buf(&d_sub_out),
-            DeviceMutPtr::from_buf(&d_x_fp32),
-            DeviceMutPtr::from_buf(&d_pre),
-            n_i32,
-            dim_i32,
-            stream,
-        )?;
 
         let sdpa_scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
-        // 2. 32 ViT blocks with exact FP32 residual stream.
-        for blk in &self.blocks {
-            ops_mhc::hc_collapse_norm_fp16(
-                &OnecatHcCollapseExpandDesc {
-                    hidden_fp32: DevicePtr::from_buf(&d_x_fp32).as_typed_ptr::<f32>(),
-                    pre_fp32: DevicePtr::from_buf(&d_pre).as_typed_ptr::<f32>(),
-                    norm_w_fp16: blk.norm1_w.as_ptr(),
-                    out_fp16: d_norm.as_mut_ptr(),
-                    num_tokens: n_i32,
-                    hidden_size: dim_i32,
-                    eps: self.cfg.rms_norm_eps,
-                    ..Default::default()
-                },
-                stream,
-            )?;
-            run_linear(
-                sess,
-                &blk.wqkv,
-                DevicePtr::from_buf(&d_norm),
-                DeviceMutPtr::from_buf(&d_qkv),
-                n_i32,
-                stream,
-            )?;
-            for (src_col, dst_buf) in [(0, &d_q), (dim_i32, &d_k), (2 * dim_i32, &d_v)] {
-                ops_tensor::tensor_slice_copy_fp16(
-                    &OnecatSliceCopyDesc {
-                        src: d_qkv.as_ptr(),
-                        dst: dst_buf.as_mut_ptr(),
-                        num_rows: n_i32,
-                        copy_cols: dim_i32,
-                        src_stride: 3 * dim_i32,
-                        dst_stride: dim_i32,
-                        src_col_off: src_col,
-                        dst_col_off: 0,
+        let plane_bytes = n * dim * 2;
+        let attn_scratch_bytes = 6 * plane_bytes;
+        let min_mlp_scratch_bytes = 3 * n.min(256) * inter * 2;
+        let scratch_bytes = attn_scratch_bytes.max(min_mlp_scratch_bytes);
+        let mlp_chunk = (scratch_bytes / (3 * inter * 2)).clamp(1, n);
+
+        // 1 & 2. Patch embedding + 32 ViT blocks + final RMSNorm -> `d_norm` (`[n, dim]` FP16).
+        match &self.weights {
+            Dsv41VisionWeights::GpuResident(gw) => {
+                {
+                    let d_patches = sess.alloc_buffer(prep.patches_fp16.len() * 2)?;
+                    d_patches.copy_from_host_slice(&prep.patches_fp16, stream)?;
+                    run_linear(
+                        sess,
+                        &gw.patch_proj,
+                        DevicePtr::from_buf(&d_patches),
+                        DeviceMutPtr::from_buf(&d_norm),
+                        n_i32,
+                        stream,
+                    )?;
+                    ops_mhc::hc_init_fp32(
+                        DevicePtr::from_buf(&d_norm),
+                        DeviceMutPtr::from_buf(&d_x_fp32),
+                        DeviceMutPtr::from_buf(&d_pre),
+                        n_i32,
+                        dim_i32,
+                        stream,
+                    )?;
+                    ops_mem::stream_sync(stream)?;
+                }
+                let d_scratch = sess.alloc_buffer(scratch_bytes)?;
+                for blk in &gw.blocks {
+                    ops_mhc::hc_collapse_norm_fp16(
+                        &OnecatHcCollapseExpandDesc {
+                            hidden_fp32: DevicePtr::from_buf(&d_x_fp32).as_typed_ptr::<f32>(),
+                            pre_fp32: DevicePtr::from_buf(&d_pre).as_typed_ptr::<f32>(),
+                            norm_w_fp16: blk.norm1_w.as_ptr(),
+                            out_fp16: d_norm.as_mut_ptr(),
+                            num_tokens: n_i32,
+                            hidden_size: dim_i32,
+                            eps: self.cfg.rms_norm_eps,
+                            ..Default::default()
+                        },
+                        stream,
+                    )?;
+                    run_linear(
+                        sess,
+                        &blk.wqkv,
+                        DevicePtr::from_buf(&d_norm),
+                        DeviceMutPtr::from_buf(&d_scratch),
+                        n_i32,
+                        stream,
+                    )?;
+                    run_vit_attention_body(
+                        &d_scratch,
+                        plane_bytes,
+                        &d_cos,
+                        &d_sin,
+                        &d_cu,
+                        n_i32,
+                        dim_i32,
+                        self.cfg.num_attention_heads as i32,
+                        self.cfg.head_dim as i32,
+                        sdpa_scale,
+                        stream,
+                    )?;
+                    run_linear(
+                        sess,
+                        &blk.wo,
+                        DevicePtr::from_buf(&d_scratch),
+                        DeviceMutPtr::from_buf(&d_norm),
+                        n_i32,
+                        stream,
+                    )?;
+                    ops_mhc::hc_expand_fp32(
+                        &OnecatHcCollapseExpandDesc {
+                            block_out: d_norm.as_ptr(),
+                            hidden_inout_fp32: DeviceMutPtr::from_buf(&d_x_fp32)
+                                .as_typed_mut_ptr::<f32>(),
+                            post_fp32: DevicePtr::from_buf(&d_post).as_typed_ptr::<f32>(),
+                            comb_fp32: DevicePtr::from_buf(&d_comb).as_typed_ptr::<f32>(),
+                            num_tokens: n_i32,
+                            hidden_size: dim_i32,
+                            block_out_fp32: false,
+                            ..Default::default()
+                        },
+                        stream,
+                    )?;
+                    ops_mhc::hc_collapse_norm_fp16(
+                        &OnecatHcCollapseExpandDesc {
+                            hidden_fp32: DevicePtr::from_buf(&d_x_fp32).as_typed_ptr::<f32>(),
+                            pre_fp32: DevicePtr::from_buf(&d_pre).as_typed_ptr::<f32>(),
+                            norm_w_fp16: blk.norm2_w.as_ptr(),
+                            out_fp16: d_norm.as_mut_ptr(),
+                            num_tokens: n_i32,
+                            hidden_size: dim_i32,
+                            eps: self.cfg.rms_norm_eps,
+                            ..Default::default()
+                        },
+                        stream,
+                    )?;
+                    let mut start = 0usize;
+                    while start < n {
+                        let chunk = (n - start).min(mlp_chunk);
+                        let chunk_i32 = chunk as i32;
+                        let tok_off = start * dim * 2;
+                        let mlp_mid_off = chunk * 2 * inter * 2;
+                        run_linear(
+                            sess,
+                            &blk.mlp_w1,
+                            DevicePtr::from_buf_offset(&d_norm, tok_off),
+                            DeviceMutPtr::from_buf(&d_scratch),
+                            chunk_i32,
+                            stream,
+                        )?;
+                        ops_norm::silu_and_mul_fp16(
+                            DevicePtr::from_buf(&d_scratch),
+                            DeviceMutPtr::from_buf_offset(&d_scratch, mlp_mid_off),
+                            chunk_i32,
+                            inter as i32,
+                            0.0,
+                            stream,
+                        )?;
+                        run_linear(
+                            sess,
+                            &blk.mlp_w2,
+                            DevicePtr::from_buf_offset(&d_scratch, mlp_mid_off),
+                            DeviceMutPtr::from_buf_offset(&d_norm, tok_off),
+                            chunk_i32,
+                            stream,
+                        )?;
+                        start += chunk;
+                    }
+                    ops_mhc::hc_expand_fp32(
+                        &OnecatHcCollapseExpandDesc {
+                            block_out: d_norm.as_ptr(),
+                            hidden_inout_fp32: DeviceMutPtr::from_buf(&d_x_fp32)
+                                .as_typed_mut_ptr::<f32>(),
+                            post_fp32: DevicePtr::from_buf(&d_post).as_typed_ptr::<f32>(),
+                            comb_fp32: DevicePtr::from_buf(&d_comb).as_typed_ptr::<f32>(),
+                            num_tokens: n_i32,
+                            hidden_size: dim_i32,
+                            block_out_fp32: false,
+                            ..Default::default()
+                        },
+                        stream,
+                    )?;
+                }
+                ops_mhc::hc_collapse_norm_fp16(
+                    &OnecatHcCollapseExpandDesc {
+                        hidden_fp32: DevicePtr::from_buf(&d_x_fp32).as_typed_ptr::<f32>(),
+                        pre_fp32: DevicePtr::from_buf(&d_pre).as_typed_ptr::<f32>(),
+                        norm_w_fp16: gw.final_norm_w.as_ptr(),
+                        out_fp16: d_norm.as_mut_ptr(),
+                        num_tokens: n_i32,
+                        hidden_size: dim_i32,
+                        eps: self.cfg.rms_norm_eps,
+                        ..Default::default()
                     },
                     stream,
                 )?;
+                ops_mem::stream_sync(stream)?;
             }
-            ops_vision::rope_2d_fp16(
-                &OnecatVisionRope2dDesc {
-                    q_inout: d_q.as_mut_ptr(),
-                    k_inout: d_k.as_mut_ptr(),
-                    rotary_pos_cos: DevicePtr::from_buf(&d_cos).as_typed_ptr::<f32>(),
-                    rotary_pos_sin: DevicePtr::from_buf(&d_sin).as_typed_ptr::<f32>(),
-                    total_tokens: n_i32,
-                    num_heads: self.cfg.num_attention_heads as i32,
-                    head_dim: self.cfg.head_dim as i32,
-                    neox_style: true,
-                },
-                stream,
-            )?;
-            ops_vision::varlen_sdpa(
-                &OnecatVisionSdpaDesc {
-                    q: d_q.as_ptr(),
-                    k: d_k.as_ptr(),
-                    v: d_v.as_ptr(),
-                    cu_seqlens: DevicePtr::from_buf(&d_cu).as_typed_ptr::<i32>(),
-                    output: d_attn_o.as_mut_ptr(),
-                    total_tokens: n_i32,
-                    num_images: 1,
-                    num_heads: self.cfg.num_attention_heads as i32,
-                    head_dim: self.cfg.head_dim as i32,
-                    softmax_scale: sdpa_scale,
-                },
-                stream,
-            )?;
-            run_linear(
-                sess,
-                &blk.wo,
-                DevicePtr::from_buf(&d_attn_o),
-                DeviceMutPtr::from_buf(&d_sub_out),
-                n_i32,
-                stream,
-            )?;
-            ops_mhc::hc_expand_fp32(
-                &OnecatHcCollapseExpandDesc {
-                    block_out: d_sub_out.as_ptr(),
-                    hidden_inout_fp32: DeviceMutPtr::from_buf(&d_x_fp32).as_typed_mut_ptr::<f32>(),
-                    post_fp32: DevicePtr::from_buf(&d_post).as_typed_ptr::<f32>(),
-                    comb_fp32: DevicePtr::from_buf(&d_comb).as_typed_ptr::<f32>(),
-                    num_tokens: n_i32,
-                    hidden_size: dim_i32,
-                    block_out_fp32: false,
-                    ..Default::default()
-                },
-                stream,
-            )?;
+            Dsv41VisionWeights::HostStreamed(hw) => {
+                // Single reusable ~11 MiB weight scratch + ~6 KiB bias scratch + 2 KiB norm scratch
+                // for all 32 ViT blocks (stream-ordered H2D -> GEMM, zero alloc churn in the loop).
+                let max_vit_w = hw
+                    .blocks
+                    .iter()
+                    .flat_map(|b| [&b.wqkv, &b.wo, &b.mlp_w1, &b.mlp_w2])
+                    .chain(std::iter::once(&hw.patch_proj))
+                    .map(|l| l.weight.len())
+                    .max()
+                    .unwrap_or(1);
+                let max_vit_b = hw
+                    .blocks
+                    .iter()
+                    .flat_map(|b| [&b.wqkv, &b.wo, &b.mlp_w1, &b.mlp_w2])
+                    .chain(std::iter::once(&hw.patch_proj))
+                    .filter_map(|l| l.bias.as_ref().map(Vec::len))
+                    .max()
+                    .unwrap_or(1);
+                let d_w_tmp = sess.alloc_buffer(max_vit_w)?;
+                let d_b_tmp = sess.alloc_buffer(max_vit_b)?;
+                let d_norm_w_tmp = sess.alloc_buffer(hw.final_norm_w.len())?;
 
-            ops_mhc::hc_collapse_norm_fp16(
-                &OnecatHcCollapseExpandDesc {
-                    hidden_fp32: DevicePtr::from_buf(&d_x_fp32).as_typed_ptr::<f32>(),
-                    pre_fp32: DevicePtr::from_buf(&d_pre).as_typed_ptr::<f32>(),
-                    norm_w_fp16: blk.norm2_w.as_ptr(),
-                    out_fp16: d_norm.as_mut_ptr(),
-                    num_tokens: n_i32,
-                    hidden_size: dim_i32,
-                    eps: self.cfg.rms_norm_eps,
-                    ..Default::default()
-                },
-                stream,
-            )?;
-            run_linear(
-                sess,
-                &blk.mlp_w1,
-                DevicePtr::from_buf(&d_norm),
-                DeviceMutPtr::from_buf(&d_mlp_gu),
-                n_i32,
-                stream,
-            )?;
-            ops_norm::silu_and_mul_fp16(
-                DevicePtr::from_buf(&d_mlp_gu),
-                DeviceMutPtr::from_buf(&d_mlp_mid),
-                n_i32,
-                inter as i32,
-                0.0,
-                stream,
-            )?;
-            run_linear(
-                sess,
-                &blk.mlp_w2,
-                DevicePtr::from_buf(&d_mlp_mid),
-                DeviceMutPtr::from_buf(&d_sub_out),
-                n_i32,
-                stream,
-            )?;
-            ops_mhc::hc_expand_fp32(
-                &OnecatHcCollapseExpandDesc {
-                    block_out: d_sub_out.as_ptr(),
-                    hidden_inout_fp32: DeviceMutPtr::from_buf(&d_x_fp32).as_typed_mut_ptr::<f32>(),
-                    post_fp32: DevicePtr::from_buf(&d_post).as_typed_ptr::<f32>(),
-                    comb_fp32: DevicePtr::from_buf(&d_comb).as_typed_ptr::<f32>(),
-                    num_tokens: n_i32,
-                    hidden_size: dim_i32,
-                    block_out_fp32: false,
-                    ..Default::default()
-                },
-                stream,
-            )?;
+                {
+                    let d_patches = sess.alloc_buffer(prep.patches_fp16.len() * 2)?;
+                    d_patches.copy_from_host_slice(&prep.patches_fp16, stream)?;
+                    run_host_linear(
+                        sess,
+                        &hw.patch_proj,
+                        &d_w_tmp,
+                        &d_b_tmp,
+                        DevicePtr::from_buf(&d_patches),
+                        DeviceMutPtr::from_buf(&d_norm),
+                        n_i32,
+                        stream,
+                    )?;
+                    ops_mhc::hc_init_fp32(
+                        DevicePtr::from_buf(&d_norm),
+                        DeviceMutPtr::from_buf(&d_x_fp32),
+                        DeviceMutPtr::from_buf(&d_pre),
+                        n_i32,
+                        dim_i32,
+                        stream,
+                    )?;
+                    ops_mem::stream_sync(stream)?;
+                }
+                let d_scratch = sess.alloc_buffer(scratch_bytes)?;
+                for blk in &hw.blocks {
+                    d_norm_w_tmp.copy_from_host_slice(&blk.norm1_w, stream)?;
+                    ops_mhc::hc_collapse_norm_fp16(
+                        &OnecatHcCollapseExpandDesc {
+                            hidden_fp32: DevicePtr::from_buf(&d_x_fp32).as_typed_ptr::<f32>(),
+                            pre_fp32: DevicePtr::from_buf(&d_pre).as_typed_ptr::<f32>(),
+                            norm_w_fp16: d_norm_w_tmp.as_ptr(),
+                            out_fp16: d_norm.as_mut_ptr(),
+                            num_tokens: n_i32,
+                            hidden_size: dim_i32,
+                            eps: self.cfg.rms_norm_eps,
+                            ..Default::default()
+                        },
+                        stream,
+                    )?;
+                    run_host_linear(
+                        sess,
+                        &blk.wqkv,
+                        &d_w_tmp,
+                        &d_b_tmp,
+                        DevicePtr::from_buf(&d_norm),
+                        DeviceMutPtr::from_buf(&d_scratch),
+                        n_i32,
+                        stream,
+                    )?;
+                    run_vit_attention_body(
+                        &d_scratch,
+                        plane_bytes,
+                        &d_cos,
+                        &d_sin,
+                        &d_cu,
+                        n_i32,
+                        dim_i32,
+                        self.cfg.num_attention_heads as i32,
+                        self.cfg.head_dim as i32,
+                        sdpa_scale,
+                        stream,
+                    )?;
+                    run_host_linear(
+                        sess,
+                        &blk.wo,
+                        &d_w_tmp,
+                        &d_b_tmp,
+                        DevicePtr::from_buf(&d_scratch),
+                        DeviceMutPtr::from_buf(&d_norm),
+                        n_i32,
+                        stream,
+                    )?;
+                    ops_mhc::hc_expand_fp32(
+                        &OnecatHcCollapseExpandDesc {
+                            block_out: d_norm.as_ptr(),
+                            hidden_inout_fp32: DeviceMutPtr::from_buf(&d_x_fp32)
+                                .as_typed_mut_ptr::<f32>(),
+                            post_fp32: DevicePtr::from_buf(&d_post).as_typed_ptr::<f32>(),
+                            comb_fp32: DevicePtr::from_buf(&d_comb).as_typed_ptr::<f32>(),
+                            num_tokens: n_i32,
+                            hidden_size: dim_i32,
+                            block_out_fp32: false,
+                            ..Default::default()
+                        },
+                        stream,
+                    )?;
+                    d_norm_w_tmp.copy_from_host_slice(&blk.norm2_w, stream)?;
+                    ops_mhc::hc_collapse_norm_fp16(
+                        &OnecatHcCollapseExpandDesc {
+                            hidden_fp32: DevicePtr::from_buf(&d_x_fp32).as_typed_ptr::<f32>(),
+                            pre_fp32: DevicePtr::from_buf(&d_pre).as_typed_ptr::<f32>(),
+                            norm_w_fp16: d_norm_w_tmp.as_ptr(),
+                            out_fp16: d_norm.as_mut_ptr(),
+                            num_tokens: n_i32,
+                            hidden_size: dim_i32,
+                            eps: self.cfg.rms_norm_eps,
+                            ..Default::default()
+                        },
+                        stream,
+                    )?;
+                    let mut start = 0usize;
+                    while start < n {
+                        let chunk = (n - start).min(mlp_chunk);
+                        let chunk_i32 = chunk as i32;
+                        let tok_off = start * dim * 2;
+                        let mlp_mid_off = chunk * 2 * inter * 2;
+                        run_host_linear(
+                            sess,
+                            &blk.mlp_w1,
+                            &d_w_tmp,
+                            &d_b_tmp,
+                            DevicePtr::from_buf_offset(&d_norm, tok_off),
+                            DeviceMutPtr::from_buf(&d_scratch),
+                            chunk_i32,
+                            stream,
+                        )?;
+                        ops_norm::silu_and_mul_fp16(
+                            DevicePtr::from_buf(&d_scratch),
+                            DeviceMutPtr::from_buf_offset(&d_scratch, mlp_mid_off),
+                            chunk_i32,
+                            inter as i32,
+                            0.0,
+                            stream,
+                        )?;
+                        run_host_linear(
+                            sess,
+                            &blk.mlp_w2,
+                            &d_w_tmp,
+                            &d_b_tmp,
+                            DevicePtr::from_buf_offset(&d_scratch, mlp_mid_off),
+                            DeviceMutPtr::from_buf_offset(&d_norm, tok_off),
+                            chunk_i32,
+                            stream,
+                        )?;
+                        start += chunk;
+                    }
+                    ops_mhc::hc_expand_fp32(
+                        &OnecatHcCollapseExpandDesc {
+                            block_out: d_norm.as_ptr(),
+                            hidden_inout_fp32: DeviceMutPtr::from_buf(&d_x_fp32)
+                                .as_typed_mut_ptr::<f32>(),
+                            post_fp32: DevicePtr::from_buf(&d_post).as_typed_ptr::<f32>(),
+                            comb_fp32: DevicePtr::from_buf(&d_comb).as_typed_ptr::<f32>(),
+                            num_tokens: n_i32,
+                            hidden_size: dim_i32,
+                            block_out_fp32: false,
+                            ..Default::default()
+                        },
+                        stream,
+                    )?;
+                }
+                d_norm_w_tmp.copy_from_host_slice(&hw.final_norm_w, stream)?;
+                ops_mhc::hc_collapse_norm_fp16(
+                    &OnecatHcCollapseExpandDesc {
+                        hidden_fp32: DevicePtr::from_buf(&d_x_fp32).as_typed_ptr::<f32>(),
+                        pre_fp32: DevicePtr::from_buf(&d_pre).as_typed_ptr::<f32>(),
+                        norm_w_fp16: d_norm_w_tmp.as_ptr(),
+                        out_fp16: d_norm.as_mut_ptr(),
+                        num_tokens: n_i32,
+                        hidden_size: dim_i32,
+                        eps: self.cfg.rms_norm_eps,
+                        ..Default::default()
+                    },
+                    stream,
+                )?;
+                ops_mem::stream_sync(stream)?;
+            }
         }
 
-        // 3. Final ViT RMSNorm -> 3x3 channel-major unfold -> Aligner MLP (w1 -> GELU -> w2).
-        ops_mhc::hc_collapse_norm_fp16(
-            &OnecatHcCollapseExpandDesc {
-                hidden_fp32: DevicePtr::from_buf(&d_x_fp32).as_typed_ptr::<f32>(),
-                pre_fp32: DevicePtr::from_buf(&d_pre).as_typed_ptr::<f32>(),
-                norm_w_fp16: self.final_norm_w.as_ptr(),
-                out_fp16: d_norm.as_mut_ptr(),
-                num_tokens: n_i32,
-                hidden_size: dim_i32,
-                eps: self.cfg.rms_norm_eps,
-                ..Default::default()
-            },
-            stream,
-        )?;
+        // 3. Read back final ViT hidden -> 3x3 channel-major unfold -> Aligner MLP (w1 -> GELU -> w2).
         let mut vit_host = vec![0u16; n * dim];
         d_norm.copy_to_host_slice(&mut vit_host, stream)?;
         ops_mem::stream_sync(stream)?;
+        // Release ViT activations before allocating aligner scratch (minimizes peak transient VRAM).
+        drop((d_cos, d_sin, d_cu, d_pre, d_post, d_comb, d_x_fp32, d_norm));
 
         let unfolded = unfold_channel_major_fp16(
             &vit_host,
@@ -494,65 +681,218 @@ impl DeepseekV41VisionTower {
         d_unfold.copy_from_host_slice(&unfolded, stream)?;
         let d_align_mid = sess.alloc_buffer(n_align * text_h * 2)?;
         let d_align_out = sess.alloc_buffer(n_align * text_h * 2)?;
-        run_linear(
-            sess,
-            &self.aligner_w1,
-            DevicePtr::from_buf(&d_unfold),
-            DeviceMutPtr::from_buf(&d_align_mid),
-            n_align as i32,
-            stream,
-        )?;
-        ops_vision::gelu_fp16(
-            DevicePtr::from_buf(&d_align_mid),
-            DeviceMutPtr::from_buf(&d_align_mid),
-            (n_align * text_h) as i64,
-            stream,
-        )?;
-        run_linear(
-            sess,
-            &self.aligner_w2,
-            DevicePtr::from_buf(&d_align_mid),
-            DeviceMutPtr::from_buf(&d_align_out),
-            n_align as i32,
-            stream,
-        )?;
 
         // 4. Assemble `[image_start] + ([row_0..row_{w-1}, image_newline] * n_llm_h) + [image_end]`.
         let n_tok = prep.grid.num_tokens;
         let row_bytes = text_h * 2;
         let d_span = sess.alloc_buffer(n_tok * row_bytes)?;
-        ops_mem::memcpy_d2d_async(
-            DeviceMutPtr::from_buf(&d_span),
-            DevicePtr::from_buf(&self.image_start),
-            row_bytes,
-            stream,
-        )?;
-        let mut dst_tok = 1usize;
-        let llm_row_bytes = prep.grid.n_llm_w * row_bytes;
-        for r in 0..prep.grid.n_llm_h {
-            ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_buf_offset(&d_span, dst_tok * row_bytes),
-                DevicePtr::from_buf_offset(&d_align_out, r * llm_row_bytes),
-                llm_row_bytes,
-                stream,
-            )?;
-            dst_tok += prep.grid.n_llm_w;
-            ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_buf_offset(&d_span, dst_tok * row_bytes),
-                DevicePtr::from_buf(&self.image_newline),
-                row_bytes,
-                stream,
-            )?;
-            dst_tok += 1;
+
+        match &self.weights {
+            Dsv41VisionWeights::GpuResident(gw) => {
+                run_linear(
+                    sess,
+                    &gw.aligner_w1,
+                    DevicePtr::from_buf(&d_unfold),
+                    DeviceMutPtr::from_buf(&d_align_mid),
+                    n_align as i32,
+                    stream,
+                )?;
+                ops_vision::gelu_fp16(
+                    DevicePtr::from_buf(&d_align_mid),
+                    DeviceMutPtr::from_buf(&d_align_mid),
+                    (n_align * text_h) as i64,
+                    stream,
+                )?;
+                run_linear(
+                    sess,
+                    &gw.aligner_w2,
+                    DevicePtr::from_buf(&d_align_mid),
+                    DeviceMutPtr::from_buf(&d_align_out),
+                    n_align as i32,
+                    stream,
+                )?;
+                assemble_image_span(
+                    &d_span,
+                    &d_align_out,
+                    &gw.image_start,
+                    &gw.image_end,
+                    &gw.image_newline,
+                    prep.grid.n_llm_h,
+                    prep.grid.n_llm_w,
+                    row_bytes,
+                    stream,
+                )?;
+            }
+            Dsv41VisionWeights::HostStreamed(hw) => {
+                let max_align_w = hw.aligner_w1.weight.len().max(hw.aligner_w2.weight.len());
+                let max_align_b = hw
+                    .aligner_w1
+                    .bias
+                    .as_ref()
+                    .map_or(0, Vec::len)
+                    .max(hw.aligner_w2.bias.as_ref().map_or(0, Vec::len))
+                    .max(1);
+                let d_w_tmp = sess.alloc_buffer(max_align_w)?;
+                let d_b_tmp = sess.alloc_buffer(max_align_b)?;
+                run_host_linear(
+                    sess,
+                    &hw.aligner_w1,
+                    &d_w_tmp,
+                    &d_b_tmp,
+                    DevicePtr::from_buf(&d_unfold),
+                    DeviceMutPtr::from_buf(&d_align_mid),
+                    n_align as i32,
+                    stream,
+                )?;
+                ops_vision::gelu_fp16(
+                    DevicePtr::from_buf(&d_align_mid),
+                    DeviceMutPtr::from_buf(&d_align_mid),
+                    (n_align * text_h) as i64,
+                    stream,
+                )?;
+                run_host_linear(
+                    sess,
+                    &hw.aligner_w2,
+                    &d_w_tmp,
+                    &d_b_tmp,
+                    DevicePtr::from_buf(&d_align_mid),
+                    DeviceMutPtr::from_buf(&d_align_out),
+                    n_align as i32,
+                    stream,
+                )?;
+                let d_img_start = sess.alloc_buffer(hw.image_start.len())?;
+                d_img_start.copy_from_host_slice(&hw.image_start, stream)?;
+                let d_img_end = sess.alloc_buffer(hw.image_end.len())?;
+                d_img_end.copy_from_host_slice(&hw.image_end, stream)?;
+                let d_img_newline = sess.alloc_buffer(hw.image_newline.len())?;
+                d_img_newline.copy_from_host_slice(&hw.image_newline, stream)?;
+                assemble_image_span(
+                    &d_span,
+                    &d_align_out,
+                    &d_img_start,
+                    &d_img_end,
+                    &d_img_newline,
+                    prep.grid.n_llm_h,
+                    prep.grid.n_llm_w,
+                    row_bytes,
+                    stream,
+                )?;
+                ops_mem::stream_sync(stream)?;
+            }
         }
-        ops_mem::memcpy_d2d_async(
-            DeviceMutPtr::from_buf_offset(&d_span, dst_tok * row_bytes),
-            DevicePtr::from_buf(&self.image_end),
-            row_bytes,
-            stream,
-        )?;
         Ok((d_span, n_tok))
     }
+}
+
+/// Layout inside `d_scratch` (`>= 6 * plane_bytes`, where `plane_bytes = n * dim * 2`):
+/// - `[0 .. 3*plane_bytes]`: input `qkv` `[n, 3*dim]` FP16 (dead after split, overwritten by `attn_o` at `[0..plane_bytes]`)
+/// - `[3*plane_bytes .. 4*plane_bytes]`: `q` `[n, dim]` FP16
+/// - `[4*plane_bytes .. 5*plane_bytes]`: `k` `[n, dim]` FP16
+/// - `[5*plane_bytes .. 6*plane_bytes]`: `v` `[n, dim]` FP16
+#[allow(clippy::too_many_arguments)]
+fn run_vit_attention_body(
+    d_scratch: &DeviceBuffer,
+    plane_bytes: usize,
+    d_cos: &DeviceBuffer,
+    d_sin: &DeviceBuffer,
+    d_cu: &DeviceBuffer,
+    n_i32: i32,
+    dim_i32: i32,
+    num_heads: i32,
+    head_dim: i32,
+    sdpa_scale: f32,
+    stream: OnecatStream,
+) -> Result<()> {
+    let q_off = 3 * plane_bytes;
+    let k_off = 4 * plane_bytes;
+    let v_off = 5 * plane_bytes;
+    for (src_col, dst_off) in [(0, q_off), (dim_i32, k_off), (2 * dim_i32, v_off)] {
+        ops_tensor::tensor_slice_copy_fp16(
+            &OnecatSliceCopyDesc {
+                src: d_scratch.as_ptr(),
+                dst: d_scratch.offset_mut_ptr(dst_off),
+                num_rows: n_i32,
+                copy_cols: dim_i32,
+                src_stride: 3 * dim_i32,
+                dst_stride: dim_i32,
+                src_col_off: src_col,
+                dst_col_off: 0,
+            },
+            stream,
+        )?;
+    }
+    ops_vision::rope_2d_fp16(
+        &OnecatVisionRope2dDesc {
+            q_inout: d_scratch.offset_mut_ptr(q_off),
+            k_inout: d_scratch.offset_mut_ptr(k_off),
+            rotary_pos_cos: DevicePtr::from_buf(d_cos).as_typed_ptr::<f32>(),
+            rotary_pos_sin: DevicePtr::from_buf(d_sin).as_typed_ptr::<f32>(),
+            total_tokens: n_i32,
+            num_heads,
+            head_dim,
+            neox_style: true,
+        },
+        stream,
+    )?;
+    ops_vision::varlen_sdpa(
+        &OnecatVisionSdpaDesc {
+            q: d_scratch.offset_ptr(q_off),
+            k: d_scratch.offset_ptr(k_off),
+            v: d_scratch.offset_ptr(v_off),
+            cu_seqlens: DevicePtr::from_buf(d_cu).as_typed_ptr::<i32>(),
+            output: d_scratch.as_mut_ptr(),
+            total_tokens: n_i32,
+            num_images: 1,
+            num_heads,
+            head_dim,
+            softmax_scale: sdpa_scale,
+        },
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_image_span(
+    d_span: &DeviceBuffer,
+    d_align_out: &DeviceBuffer,
+    image_start: &DeviceBuffer,
+    image_end: &DeviceBuffer,
+    image_newline: &DeviceBuffer,
+    n_llm_h: usize,
+    n_llm_w: usize,
+    row_bytes: usize,
+    stream: OnecatStream,
+) -> Result<()> {
+    ops_mem::memcpy_d2d_async(
+        DeviceMutPtr::from_buf(d_span),
+        DevicePtr::from_buf(image_start),
+        row_bytes,
+        stream,
+    )?;
+    let mut dst_tok = 1usize;
+    let llm_row_bytes = n_llm_w * row_bytes;
+    for r in 0..n_llm_h {
+        ops_mem::memcpy_d2d_async(
+            DeviceMutPtr::from_buf_offset(d_span, dst_tok * row_bytes),
+            DevicePtr::from_buf_offset(d_align_out, r * llm_row_bytes),
+            llm_row_bytes,
+            stream,
+        )?;
+        dst_tok += n_llm_w;
+        ops_mem::memcpy_d2d_async(
+            DeviceMutPtr::from_buf_offset(d_span, dst_tok * row_bytes),
+            DevicePtr::from_buf(image_newline),
+            row_bytes,
+            stream,
+        )?;
+        dst_tok += 1;
+    }
+    ops_mem::memcpy_d2d_async(
+        DeviceMutPtr::from_buf_offset(d_span, dst_tok * row_bytes),
+        DevicePtr::from_buf(image_end),
+        row_bytes,
+        stream,
+    )
 }
 
 fn run_linear(
@@ -582,22 +922,227 @@ fn run_linear(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_host_linear(
+    sess: &Session,
+    lin: &Dsv41HostLinear,
+    d_w_tmp: &DeviceBuffer,
+    d_b_tmp: &DeviceBuffer,
+    input: DevicePtr,
+    output: DeviceMutPtr,
+    m: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    d_w_tmp.copy_from_host_slice(&lin.weight, stream)?;
+    let bias_ptr = if let Some(ref b) = lin.bias {
+        d_b_tmp.copy_from_host_slice(b, stream)?;
+        d_b_tmp.as_ptr()
+    } else {
+        ptr::null()
+    };
+    ops_linear::gemm_fp16(
+        sess,
+        &OnecatGemmFp16Desc {
+            a: input.as_ptr(),
+            b: d_w_tmp.as_ptr(),
+            bias: bias_ptr,
+            c: output.as_mut_ptr(),
+            m,
+            n: lin.out_features,
+            k: lin.in_features,
+            alpha: 1.0,
+            beta: 0.0,
+            out_fp32: false,
+            accumulate_fp32: true,
+        },
+        stream,
+    )
+}
+
+fn read_fp16_host_vec(sf: &SafetensorsSource, name: &str) -> Result<Vec<u8>> {
+    let meta = sf
+        .meta(name)
+        .with_context(|| format!("missing DeepSeek-V4.1 vision tensor '{name}'"))?;
+    let raw = sf.read_tensor_vec(name)?;
+    match meta.dtype {
+        SourceDtype::F16 => Ok(raw),
+        SourceDtype::Bf16 => bf16_to_fp16_vec(&raw),
+        SourceDtype::F32 => f32_to_fp16_vec(&raw),
+        other => bail!("unsupported vision tensor dtype {other:?} for '{name}'"),
+    }
+}
+
+fn load_host_linear(
+    sf: &SafetensorsSource,
+    prefix: &str,
+    out_features: i32,
+    in_features: i32,
+    has_bias: bool,
+) -> Result<Dsv41HostLinear> {
+    let weight = read_fp16_host_vec(sf, &format!("{prefix}.weight"))?;
+    let bias = if has_bias {
+        Some(read_fp16_host_vec(sf, &format!("{prefix}.bias"))?)
+    } else {
+        None
+    };
+    Ok(Dsv41HostLinear {
+        weight,
+        bias,
+        out_features,
+        in_features,
+    })
+}
+
+fn load_or_share_host_weights(
+    model_dir: &Path,
+    sf: &SafetensorsSource,
+    cfg: &DeepseekV41VisionConfig,
+) -> Result<Arc<Dsv41VisionHostWeights>> {
+    let key = std::fs::canonicalize(model_dir).unwrap_or_else(|_| model_dir.to_path_buf());
+    let cache = DSV41_VISION_HOST_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache
+        .lock()
+        .map_err(|_| anyhow::anyhow!("DeepSeek-V4.1 vision host weight cache mutex poisoned"))?;
+    if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+        return Ok(existing);
+    }
+
+    let dim = cfg.hidden_size as i32;
+    let inter = cfg.intermediate_size as i32;
+    let patch_dim = (3 * cfg.patch_size * cfg.patch_size) as i32;
+    let align_in = (cfg.hidden_size * cfg.downsample_ratio * cfg.downsample_ratio) as i32;
+    let text_h = cfg.text_hidden_size as i32;
+
+    let patch_proj = load_host_linear(sf, "vision.patch_embed.proj", dim, patch_dim, true)?;
+    let mut blocks = Vec::with_capacity(cfg.num_hidden_layers);
+    for i in 0..cfg.num_hidden_layers {
+        let bp = format!("vision.blocks.{i}");
+        blocks.push(Dsv41HostVitBlock {
+            norm1_w: read_fp16_host_vec(sf, &format!("{bp}.norm1.weight"))?,
+            wqkv: load_host_linear(sf, &format!("{bp}.attn.wqkv"), 3 * dim, dim, true)?,
+            wo: load_host_linear(sf, &format!("{bp}.attn.wo"), dim, dim, true)?,
+            norm2_w: read_fp16_host_vec(sf, &format!("{bp}.norm2.weight"))?,
+            mlp_w1: load_host_linear(sf, &format!("{bp}.mlp.w1"), 2 * inter, dim, false)?,
+            mlp_w2: load_host_linear(sf, &format!("{bp}.mlp.w2"), dim, inter, false)?,
+        });
+    }
+    let final_norm_w = read_fp16_host_vec(sf, "vision.norm.weight")?;
+    let aligner_w1 = load_host_linear(sf, "aligner.w1", text_h, align_in, true)?;
+    let aligner_w2 = load_host_linear(sf, "aligner.w2", text_h, text_h, true)?;
+    let image_start = read_fp16_host_vec(sf, "image_start")?;
+    let image_end = read_fp16_host_vec(sf, "image_end")?;
+    let image_newline = read_fp16_host_vec(sf, "image_newline")?;
+
+    let lin_bytes = |l: &Dsv41HostLinear| l.weight.len() + l.bias.as_ref().map_or(0, Vec::len);
+    let total_bytes = lin_bytes(&patch_proj)
+        + blocks
+            .iter()
+            .map(|b| {
+                b.norm1_w.len()
+                    + lin_bytes(&b.wqkv)
+                    + lin_bytes(&b.wo)
+                    + b.norm2_w.len()
+                    + lin_bytes(&b.mlp_w1)
+                    + lin_bytes(&b.mlp_w2)
+            })
+            .sum::<usize>()
+        + final_norm_w.len()
+        + lin_bytes(&aligner_w1)
+        + lin_bytes(&aligner_w2)
+        + image_start.len()
+        + image_end.len()
+        + image_newline.len();
+
+    let arc = Arc::new(Dsv41VisionHostWeights {
+        patch_proj,
+        blocks,
+        final_norm_w,
+        aligner_w1,
+        aligner_w2,
+        image_start,
+        image_end,
+        image_newline,
+        total_bytes,
+    });
+    guard.insert(key, Arc::downgrade(&arc));
+    Ok(arc)
+}
+
+fn load_gpu_weights(
+    sess: &Session,
+    sf: &SafetensorsSource,
+    cfg: &DeepseekV41VisionConfig,
+    stream: OnecatStream,
+) -> Result<Dsv41VisionGpuWeights> {
+    let dim = cfg.hidden_size as i32;
+    let inter = cfg.intermediate_size as i32;
+    let patch_dim = (3 * cfg.patch_size * cfg.patch_size) as i32;
+    let align_in = (cfg.hidden_size * cfg.downsample_ratio * cfg.downsample_ratio) as i32;
+    let text_h = cfg.text_hidden_size as i32;
+
+    let patch_proj = load_linear(
+        sess,
+        sf,
+        "vision.patch_embed.proj",
+        dim,
+        patch_dim,
+        true,
+        stream,
+    )?;
+    let mut blocks = Vec::with_capacity(cfg.num_hidden_layers);
+    for i in 0..cfg.num_hidden_layers {
+        let bp = format!("vision.blocks.{i}");
+        blocks.push(Dsv41VitBlock {
+            norm1_w: load_fp16_buf(sess, sf, &format!("{bp}.norm1.weight"), stream)?,
+            wqkv: load_linear(
+                sess,
+                sf,
+                &format!("{bp}.attn.wqkv"),
+                3 * dim,
+                dim,
+                true,
+                stream,
+            )?,
+            wo: load_linear(sess, sf, &format!("{bp}.attn.wo"), dim, dim, true, stream)?,
+            norm2_w: load_fp16_buf(sess, sf, &format!("{bp}.norm2.weight"), stream)?,
+            mlp_w1: load_linear(
+                sess,
+                sf,
+                &format!("{bp}.mlp.w1"),
+                2 * inter,
+                dim,
+                false,
+                stream,
+            )?,
+            mlp_w2: load_linear(sess, sf, &format!("{bp}.mlp.w2"), dim, inter, false, stream)?,
+        });
+    }
+    let final_norm_w = load_fp16_buf(sess, sf, "vision.norm.weight", stream)?;
+    let aligner_w1 = load_linear(sess, sf, "aligner.w1", text_h, align_in, true, stream)?;
+    let aligner_w2 = load_linear(sess, sf, "aligner.w2", text_h, text_h, true, stream)?;
+    let image_start = load_fp16_buf(sess, sf, "image_start", stream)?;
+    let image_end = load_fp16_buf(sess, sf, "image_end", stream)?;
+    let image_newline = load_fp16_buf(sess, sf, "image_newline", stream)?;
+    ops_mem::stream_sync(stream)?;
+    Ok(Dsv41VisionGpuWeights {
+        patch_proj,
+        blocks,
+        final_norm_w,
+        aligner_w1,
+        aligner_w2,
+        image_start,
+        image_end,
+        image_newline,
+    })
+}
+
 fn load_fp16_buf(
     sess: &Session,
     sf: &SafetensorsSource,
     name: &str,
     stream: OnecatStream,
 ) -> Result<DeviceBuffer> {
-    let meta = sf
-        .meta(name)
-        .with_context(|| format!("missing DeepSeek-V4.1 vision tensor '{name}'"))?;
-    let raw = sf.read_tensor_vec(name)?;
-    let fp16_bytes = match meta.dtype {
-        SourceDtype::F16 => raw,
-        SourceDtype::Bf16 => bf16_to_fp16_vec(&raw)?,
-        SourceDtype::F32 => f32_to_fp16_vec(&raw)?,
-        other => bail!("unsupported vision tensor dtype {other:?} for '{name}'"),
-    };
+    let fp16_bytes = read_fp16_host_vec(sf, name)?;
     let buf = sess.alloc_buffer(fp16_bytes.len())?;
     buf.copy_from_host_slice(&fp16_bytes, stream)?;
     Ok(buf)
