@@ -3,43 +3,45 @@
 // 1CatRT V2 — EXL3 Strata Adaptive Hot/Cold VRAM Swapper, Prefill Pre-Warming,
 // and Dual-Lane Async 9-Slot LRU Staging.
 
-use std::collections::HashMap;
-
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::moe_exl3::{self as ops_exl3, Exl3SlabTransferArgs};
-use onecat_ops::{DeviceMutPtr, HostMutPtr, OnecatStream};
+use onecat_ops::moe_exl3::{self as ops_exl3, Exl3CpuJobArgs, Exl3SlabTransferArgs};
+use onecat_ops::{DeviceMutPtr, HostMutPtr, HostPtr, OnecatStream};
 use tracing::warn;
 
 use super::exl3_bank::{EXL3_H2D_RING_SLOTS, EXL3_YOCO_TAIL_ROWS, Exl3TieredBank};
 
 /// Packs grouped GPU routes into up-to-4-token tiles for `decode_grouped_forward`.
 pub(super) fn build_decode_tiles(route_slots: &[i32]) -> (Vec<i32>, Vec<i32>, Vec<i32>, i32) {
-    let mut by_slot: HashMap<i32, Vec<i32>> = HashMap::new();
-    for (r_idx, &slot) in route_slots.iter().enumerate() {
-        by_slot.entry(slot).or_default().push(r_idx as i32);
-    }
-    let mut keys: Vec<i32> = by_slot.keys().copied().collect();
-    keys.sort_unstable();
+    let mut pairs: Vec<(i32, i32)> = route_slots
+        .iter()
+        .enumerate()
+        .map(|(r_idx, &slot)| (slot, r_idx as i32))
+        .collect();
+    pairs.sort_unstable_by_key(|&(slot, r_idx)| (slot, r_idx));
 
-    let mut tile_slot = Vec::new();
-    let mut tile_m = Vec::new();
-    let mut tile_routes = Vec::new();
+    let mut tile_slot = Vec::with_capacity(pairs.len());
+    let mut tile_m = Vec::with_capacity(pairs.len());
+    let mut tile_routes = Vec::with_capacity(pairs.len() * 4);
     let mut max_m = 1i32;
 
-    for slot in keys {
-        let Some(routes) = by_slot.get(&slot) else {
-            continue;
-        };
-        for chunk in routes.chunks(4) {
+    let mut i = 0usize;
+    while i < pairs.len() {
+        let slot = pairs[i].0;
+        let mut end = i + 1;
+        while end < pairs.len() && pairs[end].0 == slot {
+            end += 1;
+        }
+        for chunk in pairs[i..end].chunks(4) {
             let m = chunk.len() as i32;
             max_m = max_m.max(m);
             tile_slot.push(slot);
             tile_m.push(m);
             for j in 0..4 {
-                tile_routes.push(chunk.get(j).copied().unwrap_or(0));
+                tile_routes.push(chunk.get(j).map_or(0, |&(_, r)| r));
             }
         }
+        i = end;
     }
     (tile_slot, tile_m, tile_routes, max_m)
 }
@@ -205,6 +207,8 @@ impl Exl3TieredBank {
         let bank_sizes = layer.gpu.sizes();
 
         // 1. Pack evicted Hot VRAM slot -> pinned `h_swap_d2h` via `d_gpu_bounce[0]`.
+        //    No intermediate `stream_sync` needed before step 2: both run in order on `stream`
+        //    and touch disjoint host buffers (`h_swap_d2h` vs `cold_slabs`/`h_pin_bounce`).
         let d2h_xfer = Exl3SlabTransferArgs {
             host_slab: HostMutPtr::from_mut_slice(
                 &mut self.h_swap_d2h.as_mut_slice()[..slab_bytes],
@@ -217,7 +221,6 @@ impl Exl3TieredBank {
         }
         .to_desc();
         ops_exl3::pack_slab_d2h(&d2h_xfer, stream)?;
-        ops_mem::stream_sync(stream)?;
 
         // 2. Stage promoted Cold RAM slab -> Hot VRAM `hot_slot` via `d_gpu_bounce[0]`.
         let off = cold_idx * slab_bytes;
@@ -260,56 +263,103 @@ impl Exl3TieredBank {
         Ok(true)
     }
 
-    /// Updates per-layer heat from prefill routing counts and immediately swaps the hottest
-    /// domain-cold prompt expert(s) into VRAM when `num_tokens >= 512` (so decode starts warm
-    /// on code/reasoning/domain shifts with zero cold ramp-up penalty).
-    pub(super) fn record_prefill_and_prewarm(
-        &mut self,
-        local_layer: usize,
-        expert_counts: &[(usize, usize)],
-        num_tokens: usize,
-        stream: OnecatStream,
-    ) -> Result<()> {
+    /// Records per-layer prefill routing heat into Strata EMA without blocking prefill TTFT.
+    /// Actual Hot<->Cold VRAM promotions run asynchronously between decode steps via
+    /// [`Self::drain_strata_and_promote`] so prefill never stalls on synchronous PCIe swaps.
+    pub(super) fn record_prefill_heat(&mut self, local_layer: usize, expert_counts: &[usize]) {
         if self.doorbell_armed || !self.strata_enabled {
-            return Ok(());
+            return;
         }
-        let max_swaps = if num_tokens >= 1024 {
-            2usize
-        } else if num_tokens >= 32 {
-            1usize
-        } else {
-            0usize
-        };
+        if local_layer == 0 {
+            self.strata_round = self.strata_round.wrapping_add(1);
+        }
         let layer = &mut self.layers[local_layer];
         for v in &mut layer.ema_hits {
             *v *= EXL3_PREFILL_EMA_DECAY;
         }
-        for &(eid, cnt) in expert_counts {
-            if eid < layer.ema_hits.len() {
+        for (eid, &cnt) in expert_counts.iter().enumerate() {
+            if cnt > 0 && eid < layer.ema_hits.len() {
                 layer.ema_hits[eid] += (cnt as f32).min(12.0);
             }
         }
-        if max_swaps == 0 || layer.n_hot == 0 || layer.n_cold == 0 {
-            return Ok(());
+    }
+
+    /// Submits an async AVX-512 BF16 CPU cold-expert job for a prefill chunk on `local_layer`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn submit_prefill_cpu_cold(
+        &mut self,
+        local_layer: usize,
+        num_tokens: i32,
+        hidden_size: usize,
+        cold_toks: &[i32],
+        cold_cidxs: &[i32],
+        cold_ws: &[f32],
+    ) -> Result<()> {
+        let n = num_tokens as usize;
+        let layer = &self.layers[local_layer];
+        let job = Exl3CpuJobArgs {
+            out_fp32: HostMutPtr::from_mut_slice(
+                &mut self.h_cpu_out_fp32.as_mut_slice()[..n * hidden_size],
+            ),
+            x_fp16: HostPtr::from_slice(&self.h_x_fp16.as_slice()[..n * hidden_size]),
+            route_tok_idx: cold_toks,
+            route_cold_idx: cold_cidxs,
+            route_weights: cold_ws,
+            cold_packed: HostPtr::from_slice(layer.cold_slabs.as_slice()),
+            slab_bytes: layer.layout.slab_bytes,
+            num_tokens,
+            num_cold: layer.n_cold as i32,
+            geom: layer.geom,
+            offsets: layer.offsets(),
         }
-        let min_cold_heat = if num_tokens >= 512 { 3.0 } else { 2.5 };
-        let mut swaps_done = 0usize;
-        while swaps_done < max_swaps {
-            let candidate = {
-                let l = &self.layers[local_layer];
-                find_best_strata_swap(l, 1.45, min_cold_heat)
-            };
-            let Some((hot_slot, cold_idx)) = candidate else {
-                break;
-            };
-            if self.swap_vram_cold_inplace(local_layer, hot_slot, cold_idx, stream)? {
-                self.layers[local_layer].last_swap_round = self.strata_round;
-                swaps_done += 1;
-            } else {
-                break;
-            }
+        .to_desc()?;
+        self.cpu_pool.submit(&job)
+    }
+
+    /// Stages one prefill cold slab into `ovf_gpu[ring_slot]` on `h2d_stream`. Pinned layers DMA
+    /// directly from read-only `cold_slabs` (zero host stall; GPU-side `ev_ovf_done` is exact).
+    pub(super) fn stage_prefill_cold_slot(
+        &mut self,
+        local_layer: usize,
+        cidx: usize,
+        ring_slot: usize,
+        wait_ovf_done: bool,
+        wait_h2d_bounce: bool,
+    ) -> Result<()> {
+        let h2d = self.h2d_stream.raw();
+        let is_pinned = self.layers[local_layer].cold_slabs.is_pinned();
+        if !is_pinned && wait_h2d_bounce {
+            self.ev_h2d_ring[ring_slot].sync()?;
         }
-        Ok(())
+        if wait_ovf_done {
+            ops_mem::stream_wait_event(h2d, &self.ev_ovf_done[ring_slot])?;
+        }
+        let ring_off = ring_slot * self.max_slab_bytes;
+        let ovf = self
+            .ovf_gpu
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("EXL3 overflow bank missing"))?;
+        let layer = &mut self.layers[local_layer];
+        let off = cidx * layer.layout.slab_bytes;
+        let slab_slice = &mut layer.cold_slabs.as_mut_slice()[off..off + layer.layout.slab_bytes];
+        let pin_bounce = if is_pinned {
+            None
+        } else {
+            Some(HostMutPtr::from_mut_slice(
+                &mut self.h_pin_bounce.as_mut_slice()[ring_off..ring_off + layer.layout.slab_bytes],
+            ))
+        };
+        let xfer = Exl3SlabTransferArgs {
+            host_slab: HostMutPtr::from_mut_slice(slab_slice),
+            host_pin_bounce: pin_bounce,
+            gpu_bounce: DeviceMutPtr::from_buf_offset(&self.d_gpu_bounce, ring_off),
+            bank: ovf.mut_ptrs(),
+            sizes: layer.gpu.sizes(),
+            slot: ring_slot as i32,
+        }
+        .to_desc();
+        ops_exl3::stage_slab_h2d(&xfer, h2d)?;
+        ops_mem::event_record(&self.ev_h2d_ring[ring_slot], h2d)
     }
 
     /// Updates Strata EMA heat & rolling hit-rate during Dual-Lane decode (`4 <= n <= 24`,

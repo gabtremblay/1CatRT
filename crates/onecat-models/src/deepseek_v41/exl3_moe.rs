@@ -6,7 +6,6 @@
 //   - Prefill n > 24: Dual-Lane GPU cuBLAS TensorCore + Async AVX-512 BF16 (m >= 4)
 //   - YOCO LAST_ROWS=512 tail trimming on final layer when only tail logits are needed.
 
-use std::collections::HashMap;
 use std::ptr;
 
 use anyhow::Result;
@@ -140,9 +139,8 @@ impl DeepseekV41Rank {
         let x_in_ptr = DevicePtr::from_buf_offset(&self.d_block_in, active_start * h * 2);
         let out_fp32_ptr =
             DeviceMutPtr::from_buf_offset(&self.d_block_out_fp32, active_start * h * 4);
-        let sh_out_ptr =
-            DeviceMutPtr::from_buf_offset(&self.d_shared_out_fp16, active_start * h * 2);
-        let sh_out_ro = DevicePtr::from_buf_offset(&self.d_shared_out_fp16, active_start * h * 2);
+        let sh_out_ptr = DeviceMutPtr::from_buf_offset(self.shared_out_buf(), active_start * h * 2);
+        let sh_out_ro = DevicePtr::from_buf_offset(self.shared_out_buf(), active_start * h * 2);
         let active_hidden_elems = (active_tokens as usize) * h;
 
         // 1. Shared FP8 Expert (asynchronously overlapped on shared_stream when direct QPN8).
@@ -171,15 +169,15 @@ impl DeepseekV41Rank {
             &self.layers[local_layer].moe.shared_gate_up,
             sess,
             x_in_ptr,
-            DeviceMutPtr::from_buf(&self.d_shared_gate_up),
+            self.shared_gate_up_mut(),
             active_tokens,
             sh_ws_ptr,
             sh_ws_bytes,
             sh_stream,
         )?;
         ops_norm::silu_and_mul_fp16(
-            DevicePtr::from_buf(&self.d_shared_gate_up),
-            DeviceMutPtr::from_buf(&self.d_shared_mid),
+            self.shared_gate_up_ptr(),
+            self.shared_mid_mut(),
             active_tokens,
             self.shared_inter_local,
             DSV41_SWIGLU_LIMIT,
@@ -188,7 +186,7 @@ impl DeepseekV41Rank {
         linear_forward_fast(
             &self.layers[local_layer].moe.shared_down,
             sess,
-            DevicePtr::from_buf(&self.d_shared_mid),
+            self.shared_mid_ptr(),
             sh_out_ptr,
             active_tokens,
             sh_ws_ptr,
@@ -493,6 +491,8 @@ impl DeepseekV41Rank {
         num_tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
+        let d_cpu_out_mut = DeviceMutPtr::from_buf(&self.d_moe_out_fp32);
+        let d_cpu_out_ro = DevicePtr::from_buf(&self.d_moe_out_fp32);
         let bank = self
             .exl3_bank
             .as_mut()
@@ -524,7 +524,7 @@ impl DeepseekV41Rank {
         let mut hot_slots = Vec::with_capacity(n_routes_total);
         let mut hot_toks = Vec::with_capacity(n_routes_total);
         let mut hot_ws = Vec::with_capacity(n_routes_total);
-        let mut cold_by_eid: HashMap<usize, (usize, Vec<(i32, f32)>)> = HashMap::new();
+        let mut cold_groups: Vec<ColdExpertRoutes> = Vec::with_capacity(n_routes_total.min(32));
         let tick = {
             bank.lru_tick = bank.lru_tick.wrapping_add(1);
             bank.lru_tick
@@ -553,11 +553,11 @@ impl DeepseekV41Rank {
                         hot_ws.push(ws[idx]);
                     } else {
                         let cidx = (-(s + 1)) as usize;
-                        cold_by_eid
-                            .entry(eid_u)
-                            .or_insert_with(|| (cidx, Vec::new()))
-                            .1
-                            .push((t as i32, ws[idx]));
+                        if let Some(grp) = cold_groups.iter_mut().find(|g| g.0 == eid_u) {
+                            grp.2.push((t as i32, ws[idx]));
+                        } else {
+                            cold_groups.push((eid_u, cidx, vec![(t as i32, ws[idx])]));
+                        }
                     }
                 }
             }
@@ -571,10 +571,6 @@ impl DeepseekV41Rank {
         // Stream 65% of unique cold misses via async PCIe DMA directly into live 9-slot LRU VRAM
         // (with `ovf_gpu` fallback) while 35% run concurrently on Zen 4 AVX-512 — saturating both
         // PCIe DMA + DDR5 CPU lanes and maintaining 35-40% temporal LRU hit rate across rounds!
-        let mut cold_groups: Vec<ColdExpertRoutes> = cold_by_eid
-            .into_iter()
-            .map(|(eid, (cidx, routes))| (eid, cidx, routes))
-            .collect();
         cold_groups.sort_unstable_by(|a, b| b.2.len().cmp(&a.2.len()).then_with(|| a.0.cmp(&b.0)));
         let layer_is_pinned = bank.layers[local_layer].cold_slabs.is_pinned();
         let can_gpu_cold_lane = bank.ovf_gpu.is_some() || bank.layers[local_layer].n_lru > 0;
@@ -692,16 +688,11 @@ impl DeepseekV41Rank {
         if has_cpu_cold {
             let _cpu_ms = bank.cpu_pool.wait()?;
             ops_mem::memcpy_h2d_slice_async(
-                DeviceMutPtr::from_buf(&bank.d_cpu_out_fp32),
+                d_cpu_out_mut,
                 &bank.h_cpu_out_fp32.as_slice()[..n * h],
                 stream,
             )?;
-            ops_exl3::add_fp32_inplace(
-                out_fp32_ptr,
-                DevicePtr::from_buf(&bank.d_cpu_out_fp32),
-                (n * h) as i64,
-                stream,
-            )?;
+            ops_exl3::add_fp32_inplace(out_fp32_ptr, d_cpu_out_ro, (n * h) as i64, stream)?;
         }
         Ok(())
     }

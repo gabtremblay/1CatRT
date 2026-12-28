@@ -293,12 +293,12 @@ pub(super) struct Exl3TieredBank {
     pub(super) h_prefill_tidx: PinnedBuf<i64>,
     pub(super) h_prefill_rw: PinnedBuf<f32>,
 
-    // Pinned host staging for Dual-Lane CPU+GPU (decode 4..=24 and prefill > 24)
+    // Pinned host staging for Dual-Lane CPU+GPU (decode 4..=24 and prefill > 24).
+    // Device staging for CPU output reuses `DeepseekV41Rank::d_moe_out_fp32` (disjoint lifetime).
     pub(super) h_topk_ids: PinnedBuf<i32>,
     pub(super) h_topk_weights: PinnedBuf<f32>,
     pub(super) h_x_fp16: PinnedBuf<u16>,
     pub(super) h_cpu_out_fp32: PinnedBuf<f32>,
-    pub(super) d_cpu_out_fp32: DeviceBuffer,
 }
 
 impl Exl3TieredBank {
@@ -570,7 +570,6 @@ impl Exl3TieredBank {
         let h_topk_weights = PinnedBuf::<f32>::zeroed(max_step_tokens * top_k)?;
         let h_x_fp16 = PinnedBuf::<u16>::zeroed(max_step_tokens * hidden_size)?;
         let h_cpu_out_fp32 = PinnedBuf::<f32>::zeroed(max_step_tokens * hidden_size)?;
-        let d_cpu_out_fp32 = sess.alloc_buffer(max_step_tokens * hidden_size * 4)?;
 
         ops_mem::stream_sync(stream)?;
         let total_hot: usize = layers.iter().map(|l| l.n_hot).sum();
@@ -651,7 +650,6 @@ impl Exl3TieredBank {
             h_topk_weights,
             h_x_fp16,
             h_cpu_out_fp32,
-            d_cpu_out_fp32,
         })
     }
 

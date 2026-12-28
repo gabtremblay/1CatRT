@@ -318,6 +318,7 @@ pub struct ContinuousScheduler {
     pub(super) uses_physical_kv_positions: bool,
     pub(super) supports_dynamic_k: bool,
     pub(super) in_place_mtp_state_slots: bool,
+    pub(super) yoco_min_tail: usize,
     pub(super) uses_ngram_prefix_seed: bool,
     /// Native shifted-MTP KV is part of each hybrid checkpoint's physical block payload.
     pub(super) mtp_prefix_next: bool,
@@ -403,6 +404,7 @@ impl ContinuousScheduler {
             uses_physical_kv_positions: false,
             supports_dynamic_k: true,
             in_place_mtp_state_slots: false,
+            yoco_min_tail: 0,
             uses_ngram_prefix_seed: false,
             mtp_prefix_next: false,
             eos_token_ids,
@@ -443,6 +445,7 @@ impl ContinuousScheduler {
         self.uses_physical_kv_positions = caps.uses_physical_kv_positions;
         self.supports_dynamic_k = caps.supports_dynamic_k;
         self.in_place_mtp_state_slots = caps.uses_in_place_mtp_state_slots;
+        self.yoco_min_tail = caps.yoco_min_tail;
         self
     }
 

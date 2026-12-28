@@ -390,29 +390,27 @@ impl DeepseekV41Rank {
         let d_expert_ids = sess.alloc_buffer(max_step_tokens * (top_k as usize) * 4)?;
         let d_expert_weights = sess.alloc_buffer(max_step_tokens * (top_k as usize) * 4)?;
         let d_moe_out_fp32 = sess.alloc_buffer(max_step_tokens * (hidden_size as usize) * 4)?;
-        let d_shared_gate_up =
-            sess.alloc_buffer(max_step_tokens * 2 * (shared_inter_local as usize) * 2)?;
-        let d_shared_mid =
-            sess.alloc_buffer(max_step_tokens * (shared_inter_local as usize) * 2)?;
-        let d_shared_out_fp16 = sess.alloc_buffer(max_step_tokens * (hidden_size as usize) * 2)?;
+        let (sh_gu, sh_mid) = (
+            max_step_tokens * 4 * (shared_inter_local as usize),
+            max_step_tokens * 2 * (shared_inter_local as usize),
+        );
+        let sh_mid_off = sh_gu.next_multiple_of(256);
+        let alias_sh = d_q_full.len() >= sh_mid_off + sh_mid;
+        let d_shared_gate_up = alloc_if(!alias_sh, sh_gu)?;
+        let d_shared_mid = alloc_if(!alias_sh, sh_mid)?;
+        let shared_mid_alias_off = if alias_sh { sh_mid_off } else { 0 };
+        let sh_out = max_step_tokens * (hidden_size as usize) * 2;
+        let d_shared_out_fp16 = alloc_if(d_attn_out.len() < sh_out, sh_out)?;
 
         let has_stage_engram = layers.iter().any(|l| l.engram.is_some());
-        let engram_local_cols = (5 * (hidden_size as usize)) / tp_size;
-        let d_engram_emb = if has_stage_engram {
-            sess.alloc_buffer(max_step_tokens * 6144 * 2)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
-        let d_engram_local = if has_stage_engram {
-            sess.alloc_buffer(max_step_tokens * engram_local_cols * 2)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
-        let d_engram_gathered = if has_stage_engram && tp_size > 1 {
-            sess.alloc_buffer(tp_size * engram_gather_chunk_rows * engram_local_cols * 2)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
+        let eg_cols = (5 * (hidden_size as usize)) / tp_size;
+        let (eg_e, eg_l) = (max_step_tokens * 6144 * 2, max_step_tokens * eg_cols * 2);
+        let d_engram_emb = alloc_if(has_stage_engram && d_q_full.len() < eg_e, eg_e)?;
+        let d_engram_local = alloc_if(has_stage_engram && d_attn_out.len() < eg_l, eg_l)?;
+        let d_engram_gathered = alloc_if(
+            has_stage_engram && tp_size > 1,
+            tp_size * engram_gather_chunk_rows * eg_cols * 2,
+        )?;
 
         let has_recv = start_layer > 0;
         let has_send = end_layer < total_layers;
@@ -766,6 +764,7 @@ impl DeepseekV41Rank {
             d_shared_gate_up,
             d_shared_mid,
             d_shared_out_fp16,
+            shared_mid_alias_off,
             d_engram_emb,
             d_engram_local,
             d_engram_gathered,

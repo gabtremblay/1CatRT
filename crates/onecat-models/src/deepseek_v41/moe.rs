@@ -139,7 +139,7 @@ impl DeepseekV41Rank {
                 let sh_ptr = if w2_defer == MoeDeferMode::W2Sg4SharedFolded {
                     DevicePtr::null()
                 } else {
-                    DevicePtr::from_buf(&self.d_shared_out_fp16)
+                    DevicePtr::from_buf(self.shared_out_buf())
                 };
                 ops_mhc::comm_ll_ar_mhc_w2_sg4_transition_fp32(
                     c,
@@ -209,7 +209,7 @@ impl DeepseekV41Rank {
             let sh_ptr = if w2_defer == MoeDeferMode::W2Sg4SharedFolded {
                 DevicePtr::null()
             } else {
-                DevicePtr::from_buf(&self.d_shared_out_fp16)
+                DevicePtr::from_buf(self.shared_out_buf())
             };
             ops_mhc::comm_ll_ar_mhc_w2_sg4_transition_fp32(
                 fuse_ar_comm,
@@ -255,7 +255,7 @@ impl DeepseekV41Rank {
             let sh_ptr = if w2_defer == MoeDeferMode::W2Sg4SharedFolded {
                 DevicePtr::null()
             } else {
-                DevicePtr::from_buf(&self.d_shared_out_fp16)
+                DevicePtr::from_buf(self.shared_out_buf())
             };
             ops_mhc::comm_ll_ar_mhc_w2_sg4_transition_fp32(
                 fuse_ar_comm,
@@ -380,7 +380,7 @@ impl DeepseekV41Rank {
                 router_desc: &router_desc,
                 shared_gu_codes: *gu_c,
                 shared_gu_scales: *gu_s,
-                shared_mid_fp16: DeviceMutPtr::from_buf(&self.d_shared_mid),
+                shared_mid_fp16: self.shared_mid_mut(),
                 ws_sh_part_fp32: DeviceMutPtr::from_buf(&self.d_shared_workspace),
                 ws_sh_bytes: self.d_shared_workspace.len(),
                 shared_inter: self.shared_inter_local,
@@ -450,7 +450,7 @@ impl DeepseekV41Rank {
                         pre_goff: DevicePtr::from_buf_offset(&self.d_workspace, FUSED_MOE_GOFF_OFF),
                         shared_dn_codes: *dn_c,
                         shared_dn_scales: *dn_s,
-                        shared_mid_fp16: DevicePtr::from_buf(&self.d_shared_mid),
+                        shared_mid_fp16: self.shared_mid_ptr(),
                         shared_block_n: *dn_bn,
                         shared_block_k: *dn_bk,
                         w2_part_out_fp32: w2_part_ptr,
@@ -505,15 +505,15 @@ impl DeepseekV41Rank {
             &moe.shared_gate_up,
             sess,
             DevicePtr::from_buf(&self.d_block_in),
-            DeviceMutPtr::from_buf(&self.d_shared_gate_up),
+            self.shared_gate_up_mut(),
             num_tokens,
             sh_ws_ptr,
             sh_ws_bytes,
             sh_stream,
         )?;
         ops_norm::silu_and_mul_fp16(
-            DevicePtr::from_buf(&self.d_shared_gate_up),
-            DeviceMutPtr::from_buf(&self.d_shared_mid),
+            self.shared_gate_up_ptr(),
+            self.shared_mid_mut(),
             num_tokens,
             self.shared_inter_local,
             DSV41_SWIGLU_LIMIT,
@@ -522,8 +522,8 @@ impl DeepseekV41Rank {
         linear_forward_fast(
             &moe.shared_down,
             sess,
-            DevicePtr::from_buf(&self.d_shared_mid),
-            DeviceMutPtr::from_buf(&self.d_shared_out_fp16),
+            self.shared_mid_ptr(),
+            DeviceMutPtr::from_buf(self.shared_out_buf()),
             num_tokens,
             sh_ws_ptr,
             sh_ws_bytes,
@@ -569,7 +569,7 @@ impl DeepseekV41Rank {
                 w2_gscales: DevicePtr::from_buf(&moe.w2_gscales).as_typed_ptr::<f32>(),
                 expert_ids: DevicePtr::from_buf(&self.d_expert_ids).as_typed_ptr::<i32>(),
                 expert_weights: DevicePtr::from_buf(&self.d_expert_weights).as_typed_ptr::<f32>(),
-                shared_out_fp16: self.d_shared_out_fp16.as_ptr(),
+                shared_out_fp16: self.shared_out_buf().as_ptr(),
                 shared_done_event: if overlap_shared {
                     self.ev_shared_done.raw()
                 } else {
@@ -727,7 +727,7 @@ impl DeepseekV41Rank {
                 w2_gscales: DevicePtr::from_buf(&moe.w2_gscales).as_typed_ptr::<f32>(),
                 expert_ids: DevicePtr::from_buf(&self.d_expert_ids).as_typed_ptr::<i32>(),
                 expert_weights: DevicePtr::from_buf(&self.d_expert_weights).as_typed_ptr::<f32>(),
-                shared_out_fp16: self.d_shared_out_fp16.as_ptr(),
+                shared_out_fp16: self.shared_out_buf().as_ptr(),
                 shared_done_event: if overlap_shared {
                     self.ev_shared_done.raw()
                 } else {
@@ -778,7 +778,7 @@ impl DeepseekV41Rank {
             }
             ops_mhc::tensor_add_fp32_fp16(
                 DevicePtr::from_buf(&self.d_moe_out_fp32),
-                DevicePtr::from_buf(&self.d_shared_out_fp16),
+                DevicePtr::from_buf(self.shared_out_buf()),
                 DeviceMutPtr::from_buf(&self.d_block_out_fp32),
                 hidden_elems as i64,
                 stream,

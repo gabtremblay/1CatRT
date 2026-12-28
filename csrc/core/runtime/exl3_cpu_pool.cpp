@@ -959,12 +959,14 @@ struct OnecatMoeExl3CpuPoolImpl {
         }
       } else {
         int spin_it = 0;
+        bool idle_polling = false;
         for (;;) {
           if (stop_.load(std::memory_order_acquire)) return;
           const uint64_t g = gen_.load(std::memory_order_acquire);
           if (g != my_gen) {
             my_gen = g;
             n_act = active_threads_.load(std::memory_order_relaxed);
+            idle_polling = false;
             break;
           }
 
@@ -987,32 +989,39 @@ struct OnecatMoeExl3CpuPoolImpl {
                   if (wake_dec) cv_dec_.notify_all();
                   if (wake_ext) cv_extra_.notify_all();
                 }
+                idle_polling = false;
                 break;
               }
             }
           }
 
-          bool should_sleep = !armed;
-          bool timed_out = false;
-          if (armed) {
+          bool should_sleep = !armed || idle_polling;
+          bool timed_out = armed && idle_polling;
+          int64_t elapsed_us = 0;
+          if (armed && !idle_polling) {
             onecat::exl3_cpu::cpu_pause();
             if ((++spin_it & 511) == 0) {
               const int64_t spin_lim = spin_us_.load(std::memory_order_relaxed);
-              const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+              elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - last_active).count();
               if (elapsed_us >= spin_lim) {
                 should_sleep = true;
                 timed_out = true;
               }
             }
+          } else if (armed) {
+            elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - last_active).count();
           }
 
           if (should_sleep) {
             const uint64_t sleep_agen = armed_gen_.load(std::memory_order_acquire);
             std::unique_lock<std::mutex> lk(mu_);
             sleeping_dec_.fetch_add(1, std::memory_order_acq_rel);
+            bool woke_by_signal = true;
             if (tid == 0 && db_enabled_.load(std::memory_order_acquire) && armed) {
-              cv_dec_.wait_for(lk, std::chrono::microseconds(100), [&]() {
+              const int64_t poll_us = (elapsed_us >= 20000) ? 2000 : 100;
+              woke_by_signal = cv_dec_.wait_for(lk, std::chrono::microseconds(poll_us), [&]() {
                 return stop_.load(std::memory_order_acquire) ||
                        gen_.load(std::memory_order_acquire) != my_gen ||
                        armed_gen_.load(std::memory_order_acquire) != sleep_agen;
@@ -1032,7 +1041,12 @@ struct OnecatMoeExl3CpuPoolImpl {
             }
             sleeping_dec_.fetch_sub(1, std::memory_order_acq_rel);
             if (stop_.load(std::memory_order_acquire)) return;
-            last_active = std::chrono::steady_clock::now();
+            if (woke_by_signal) {
+              last_active = std::chrono::steady_clock::now();
+              idle_polling = false;
+            } else {
+              idle_polling = true;
+            }
             spin_it = 0;
           }
         }

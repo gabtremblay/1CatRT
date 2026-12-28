@@ -570,3 +570,60 @@ fn prefill_lane_defers_prompts_with_premix_l2_state_hit_to_main_path() {
         "Prefill Lane must not admit a prompt requiring Premix L2 state promotion"
     );
 }
+
+#[test]
+fn yoco_tail_pullback_eliminates_dead_zone_on_deepseek_v41() {
+    use onecat_plan::ModelFamily;
+
+    let run_chunks = |family: ModelFamily, prefill_chunk: usize, prompt_len: usize, pp: usize| {
+        let kv = PagedKvPool::new(2048, 16, false);
+        let mut s =
+            ContinuousScheduler::new(kv, ACTIVE, 4, prefill_chunk, 32768, false, 0, 1, vec![])
+                .with_model_family(family)
+                .with_pp_stages(pp);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        s.enqueue(request(1, prompt(prompt_len, 11), 1, tx));
+        let mut chunks = Vec::new();
+        let mut next_lens = Vec::new();
+        let tok = tokenizer();
+        while let Some(ScheduledWork::Standard(step)) = s.schedule_next() {
+            chunks.push(step.input.num_tokens as usize);
+            next_lens.push(step.next_tokens.len());
+            let produces = step.seqs.iter().any(|m| m.produces_output);
+            s.commit_step(&step, &[1], &tok);
+            if produces {
+                break;
+            }
+        }
+        (chunks, next_lens)
+    };
+
+    // Dead-zone prompts [k*C+1 .. k*C+511] pull back penultimate chunk so rem >= 512!
+    let (c6420, n6420) = run_chunks(ModelFamily::DeepseekV41, 6144, 6420, 1);
+    assert_eq!(c6420, vec![5904, 516]);
+    assert!(n6420[0] >= 512);
+
+    let (c4606, n4606) = run_chunks(ModelFamily::DeepseekV41, 4096, 4606, 1);
+    assert_eq!(c4606, vec![4080, 526]);
+    assert!(n4606[0] >= 512);
+
+    let (c6145, n6145) = run_chunks(ModelFamily::DeepseekV41, 6144, 6145, 1);
+    assert_eq!(c6145, vec![5632, 513]);
+    assert!(n6145[0] >= 512);
+
+    let (c12500, n12500) = run_chunks(ModelFamily::DeepseekV41, 6144, 12500, 1);
+    assert_eq!(c12500, vec![6144, 5840, 516]);
+    assert!(n12500[0] >= 512 && n12500[1] >= 512);
+
+    // Safe prompts (rem >= 512 or single chunk) remain completely untouched.
+    let (c6876, _) = run_chunks(ModelFamily::DeepseekV41, 6144, 6876, 1);
+    assert_eq!(c6876, vec![6144, 732]);
+    let (c6144, _) = run_chunks(ModelFamily::DeepseekV41, 6144, 6144, 1);
+    assert_eq!(c6144, vec![6144]);
+
+    // Non-YOCO families and multi-stage PP remain untouched.
+    let (q6420, _) = run_chunks(ModelFamily::Qwen35Dense, 6144, 6420, 1);
+    assert_eq!(q6420, vec![6144, 276]);
+    let (pp6420, _) = run_chunks(ModelFamily::DeepseekV41, 6144, 6420, 2);
+    assert_eq!(pp6420, vec![6144, 276]);
+}

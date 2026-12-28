@@ -1145,13 +1145,29 @@ impl ContinuousScheduler {
             .min(remaining_budget)
             .min(self.prefill_chunk_limit(seq.req.prompt_tokens.len()));
         let mut passed = None;
+        let start = seq.prompt_processed;
+        // On single-stage YOCO models (e.g. DeepSeek-V4.1), keep at least `yoco_min_tail`
+        // tokens in the final chunk so penultimate chunks stay on the 20.5-layer `forward_kv_only`
+        // fast path instead of falling into the [1..511] post-KV decoder cliff.
+        if self.yoco_min_tail > 0
+            && self.policy.pp_stages() <= 1
+            && start + left == seq.req.prompt_tokens.len()
+            && chunk < left
+            && left - chunk < self.yoco_min_tail
+            && chunk >= self.yoco_min_tail.saturating_mul(2)
+        {
+            let bs = self.kv_pool.block_size().max(1);
+            let target_end = (start + left - self.yoco_min_tail) / bs * bs;
+            if target_end > start {
+                chunk = target_end - start;
+            }
+        }
         let Some(ref hc) = self.hybrid_cache else {
             return (chunk, passed);
         };
         if self.tail_snapshots {
             return (chunk, passed);
         }
-        let start = seq.prompt_processed;
         let planned_end = start + chunk;
         // The first checkpoint inside a pass of its own is saved on the way through.
         // A native MTP drafter lags one token behind, so its state is saved at the end of a pass only.

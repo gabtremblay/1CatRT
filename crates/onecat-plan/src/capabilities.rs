@@ -55,6 +55,9 @@ pub struct ModelCapabilities {
     /// Whether speculative MTP verify updates and rolls back each sequence's state slot in-place
     /// instead of requiring `k + 1` free scratch slots per sequence in `free_gdn_slots`.
     pub uses_in_place_mtp_state_slots: bool,
+    /// Minimum trailing prompt tokens preserved for the final prefill chunk on single-stage YOCO
+    /// runners so penultimate chunks keep `forward_kv_only` active (`512` for DeepSeek-V4.1, `0` otherwise).
+    pub yoco_min_tail: usize,
 }
 
 impl ModelFamily {
@@ -76,6 +79,7 @@ impl ModelFamily {
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
                 uses_in_place_mtp_state_slots: false,
+                yoco_min_tail: 0,
             },
             Self::Gemma4 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -91,6 +95,7 @@ impl ModelFamily {
                 supports_l2_hicache: true,
                 supports_l2_state_offload: false,
                 uses_in_place_mtp_state_slots: false,
+                yoco_min_tail: 0,
             },
             Self::Qwen4Moe => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -106,6 +111,7 @@ impl ModelFamily {
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
                 uses_in_place_mtp_state_slots: false,
+                yoco_min_tail: 0,
             },
             Self::DeepseekV41 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -122,6 +128,7 @@ impl ModelFamily {
                 supports_l2_hicache: false,
                 supports_l2_state_offload: true,
                 uses_in_place_mtp_state_slots: true,
+                yoco_min_tail: 512,
             },
             Self::GlmLoop => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -137,6 +144,7 @@ impl ModelFamily {
                 supports_l2_hicache: false,
                 supports_l2_state_offload: true,
                 uses_in_place_mtp_state_slots: false,
+                yoco_min_tail: 0,
             },
             Self::Inkling2 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -152,6 +160,7 @@ impl ModelFamily {
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
                 uses_in_place_mtp_state_slots: false,
+                yoco_min_tail: 0,
             },
             Self::Mistral5 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -167,6 +176,7 @@ impl ModelFamily {
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
                 uses_in_place_mtp_state_slots: false,
+                yoco_min_tail: 0,
             },
             Self::MuseGlimmer => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -184,6 +194,7 @@ impl ModelFamily {
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
                 uses_in_place_mtp_state_slots: false,
+                yoco_min_tail: 0,
             },
         }
     }

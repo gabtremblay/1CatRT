@@ -226,7 +226,7 @@ impl DeepseekV41Rank {
         let num_rows = num_tokens * (DSV41_ENGRAM_HEADS as i32);
         ops_mhc::ngram_embed_decode_rows_fp16(
             DevicePtr::from_buf(&channel.raw),
-            DeviceMutPtr::from_buf(&self.d_engram_emb),
+            DeviceMutPtr::from_buf(self.engram_emb_buf()),
             num_rows,
             engram.row_bias,
             stream,
@@ -238,11 +238,11 @@ impl DeepseekV41Rank {
             OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32
         };
         let wkv_desc = OnecatGemmFp8Desc {
-            input: self.d_engram_emb.as_ptr(),
+            input: self.engram_emb_buf().as_ptr(),
             weight_codes: engram.wkv_codes_fp8.as_ptr(),
             weight_scales: engram.wkv_scales_fp32.as_ptr(),
             bias: ptr::null(),
-            output: self.d_engram_local.as_mut_ptr(),
+            output: self.engram_local_buf().as_mut_ptr(),
             workspace: self.d_workspace.as_mut_ptr(),
             workspace_bytes: self.d_workspace.len(),
             m: num_tokens,
@@ -283,7 +283,7 @@ impl DeepseekV41Rank {
             while start < range_end {
                 let rows = (range_end - start).min(chunk);
                 let local_ptr =
-                    DevicePtr::from_buf_offset(&self.d_engram_local, start * local_cols * 2);
+                    DevicePtr::from_buf_offset(self.engram_local_buf(), start * local_cols * 2);
                 let gathered_ptr = if self.tp_size > 1 {
                     let dst_buf = if use_ws_gather {
                         &self.d_workspace

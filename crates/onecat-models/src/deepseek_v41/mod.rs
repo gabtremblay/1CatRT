@@ -48,7 +48,7 @@ mod tests;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use onecat_ops::{Comm, DeviceBuffer, DevicePtr, Event, PinnedBuf, Stream};
+use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, PinnedBuf, Stream};
 use onecat_plan::AccelerationProfile;
 use onecat_weights::WeightArena;
 
@@ -200,13 +200,14 @@ pub struct DeepseekV41Rank {
     d_expert_ids: DeviceBuffer, // [max_tokens, 6] INT32
     d_expert_weights: DeviceBuffer, // [max_tokens, 6] FP32
     d_moe_out_fp32: DeviceBuffer, // [max_tokens, H] FP32
-    d_shared_gate_up: DeviceBuffer, // [max_tokens, 2 * shared_inter_local] FP16
-    d_shared_mid: DeviceBuffer, // [max_tokens, shared_inter_local] FP16
-    d_shared_out_fp16: DeviceBuffer, // [max_tokens, H] FP16
+    d_shared_gate_up: DeviceBuffer, // [max_tokens, 2 * shared_inter_local] FP16 (or aliased in d_q_full)
+    d_shared_mid: DeviceBuffer, // [max_tokens, shared_inter_local] FP16 (or aliased in d_q_full)
+    d_shared_out_fp16: DeviceBuffer, // [max_tokens, H] FP16 (or aliased in d_attn_out)
+    shared_mid_alias_off: usize, // byte offset of d_shared_mid inside d_q_full when aliased
 
-    // Engram scratch buffers (allocated only on Stage 0 / Stage 1 when Engram active)
-    d_engram_emb: DeviceBuffer,      // [max_tokens, 6144] FP16
-    d_engram_local: DeviceBuffer,    // [max_tokens, 6400] FP16
+    // Engram scratch buffers (allocated only when larger than d_q_full / d_attn_out)
+    d_engram_emb: DeviceBuffer, // [max_tokens, 6144] FP16 (or aliased in d_q_full)
+    d_engram_local: DeviceBuffer, // [max_tokens, 6400] FP16 (or aliased in d_attn_out)
     d_engram_gathered: DeviceBuffer, // [tp_size, engram_gather_chunk_rows, 6400] FP16
 
     // PP4 contiguous send/recv, double-buffered [2] async IB ring, & export staging buffers
@@ -248,5 +249,70 @@ impl DeepseekV41Rank {
         self.dspark
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("DSpark5 drafter not loaded"))
+    }
+
+    /// Disjoint-phase scratch accessors: Engram (Phase 1) and Shared Expert (Phase 4)
+    /// reuse `d_q_full` and `d_attn_out` (Phase 2 Attention only) whenever they fit.
+    #[inline]
+    pub(super) fn engram_emb_buf(&self) -> &DeviceBuffer {
+        if !self.d_engram_emb.is_empty() {
+            &self.d_engram_emb
+        } else {
+            &self.d_q_full
+        }
+    }
+
+    #[inline]
+    pub(super) fn engram_local_buf(&self) -> &DeviceBuffer {
+        if !self.d_engram_local.is_empty() {
+            &self.d_engram_local
+        } else {
+            &self.d_attn_out
+        }
+    }
+
+    #[inline]
+    pub(super) fn shared_out_buf(&self) -> &DeviceBuffer {
+        if !self.d_shared_out_fp16.is_empty() {
+            &self.d_shared_out_fp16
+        } else {
+            &self.d_attn_out
+        }
+    }
+
+    #[inline]
+    pub(super) fn shared_gate_up_ptr(&self) -> DevicePtr {
+        DevicePtr::from_buf(if !self.d_shared_gate_up.is_empty() {
+            &self.d_shared_gate_up
+        } else {
+            &self.d_q_full
+        })
+    }
+
+    #[inline]
+    pub(super) fn shared_gate_up_mut(&self) -> DeviceMutPtr {
+        DeviceMutPtr::from_buf(if !self.d_shared_gate_up.is_empty() {
+            &self.d_shared_gate_up
+        } else {
+            &self.d_q_full
+        })
+    }
+
+    #[inline]
+    pub(super) fn shared_mid_ptr(&self) -> DevicePtr {
+        if !self.d_shared_mid.is_empty() {
+            DevicePtr::from_buf(&self.d_shared_mid)
+        } else {
+            DevicePtr::from_buf_offset(&self.d_q_full, self.shared_mid_alias_off)
+        }
+    }
+
+    #[inline]
+    pub(super) fn shared_mid_mut(&self) -> DeviceMutPtr {
+        if !self.d_shared_mid.is_empty() {
+            DeviceMutPtr::from_buf(&self.d_shared_mid)
+        } else {
+            DeviceMutPtr::from_buf_offset(&self.d_q_full, self.shared_mid_alias_off)
+        }
     }
 }
