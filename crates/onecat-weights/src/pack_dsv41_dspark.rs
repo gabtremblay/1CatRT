@@ -31,15 +31,32 @@ pub fn pack_deepseek_v41_dspark(
     let t0 = Instant::now();
     fs::create_dir_all(out_dir)?;
     let cfg: Value = serde_json::from_str(&fs::read_to_string(model_dir.join("config.json"))?)?;
-    let num_layers = cfg
-        .get("num_hidden_layers")
-        .and_then(Value::as_u64)
-        .unwrap_or(3) as usize;
-    let num_experts = cfg
-        .get("dspark_n_routed_experts")
-        .or_else(|| cfg.get("n_routed_experts"))
-        .and_then(Value::as_u64)
-        .unwrap_or(128) as usize;
+    let store = RawSafetensorsStore::open(model_dir)?;
+    let mut num_layers = 0usize;
+    while store.has(&format!("mtp.{num_layers}.attn_norm.weight")) {
+        num_layers += 1;
+    }
+    if num_layers == 0 {
+        num_layers = cfg
+            .get("text_config")
+            .and_then(|t| t.get("num_nextn_predict_layers"))
+            .or_else(|| cfg.get("num_hidden_layers"))
+            .and_then(Value::as_u64)
+            .unwrap_or(3) as usize;
+    }
+    let mut num_experts = 0usize;
+    while store.has(&format!("mtp.0.ffn.experts.{num_experts}.w1.weight")) {
+        num_experts += 1;
+    }
+    if num_experts == 0 {
+        num_experts = cfg
+            .get("text_config")
+            .and_then(|t| t.get("dspark_n_routed_experts"))
+            .or_else(|| cfg.get("dspark_n_routed_experts"))
+            .or_else(|| cfg.get("n_routed_experts"))
+            .and_then(Value::as_u64)
+            .unwrap_or(128) as usize;
+    }
     let tp = opts.tp_size;
     if !matches!(tp, 1 | 2 | 4 | 8) {
         bail!("DSpark5 packer requires tp_size in {{1, 2, 4, 8}} (got {tp})");
@@ -47,7 +64,6 @@ pub fn pack_deepseek_v41_dspark(
     let arch = "DSparkDeepseekV41ForCausalLM";
     let last_l = num_layers.saturating_sub(1);
 
-    let store = RawSafetensorsStore::open(model_dir)?;
     let mut writers: Vec<StreamingOnecwWriter> = (0..tp)
         .map(|r| {
             StreamingOnecwWriter::create(
@@ -101,7 +117,11 @@ pub fn pack_deepseek_v41_dspark(
         "norm.weight",
         opts.checksum,
     )?;
-    let m_emb = format!("mtp.{last_l}.markov_head.embed.weight");
+    let m_emb = if store.has(&format!("mtp.{last_l}.markov_head.markov_w1.weight")) {
+        format!("mtp.{last_l}.markov_head.markov_w1.weight")
+    } else {
+        format!("mtp.{last_l}.markov_head.embed.weight")
+    };
     emit_rep_fp16(
         &mut writers,
         &store,
@@ -245,7 +265,11 @@ pub fn pack_deepseek_v41_dspark(
     }
 
     // Vocab-sharded Markov transition head [vocab/tp, 256] BF16 (single read + parallel write)
-    let mhk = format!("mtp.{last_l}.markov_head.head.weight");
+    let mhk = if store.has(&format!("mtp.{last_l}.markov_head.markov_w2.weight")) {
+        format!("mtp.{last_l}.markov_head.markov_w2.weight")
+    } else {
+        format!("mtp.{last_l}.markov_head.head.weight")
+    };
     let mhm = store
         .meta(&mhk)
         .ok_or_else(|| anyhow::anyhow!("missing '{mhk}'"))?;

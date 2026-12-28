@@ -529,12 +529,29 @@ pub fn pack_deepseek_v41_stage(
         w.finish_replicated_phase()?;
     }
 
-    // Phase 2: TP-sharded tensors (parallel attention/shared-expert prep + pipelined MXFP4 batches)
+    // Optional hybrid mode: pack native FP8/BF16 dense/shared/head/DSpark into .1cw while
+    // keeping routed MoE experts in an external EXL3 checkpoint directory (zero double-quant).
+    let exl3_source_dir = std::env::var("ONECAT_PACK_EXL3_SOURCE_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let include_routed_experts = exl3_source_dir.is_none();
+
+    // Phase 2: TP-sharded tensors (parallel attention/shared-expert prep + optional MXFP4 experts)
     for l in start_layer..end_layer {
         let lp = format!("layers.{l}");
         let entries = prepare_v41_non_expert_sharded_layer(&store, &lp, tp)?;
         write_sharded_entries_parallel(&mut writers, &entries, opts.checksum)?;
-        emit_mxfp4_experts_streaming(&mut writers, &store, &lp, &lp, num_experts, opts.checksum)?;
+        if include_routed_experts {
+            emit_mxfp4_experts_streaming(
+                &mut writers,
+                &store,
+                &lp,
+                &lp,
+                num_experts,
+                opts.checksum,
+            )?;
+        }
         store.release_shard(&format!("{lp}.attn.wq_b.weight"));
         write_ranks_parallel(&mut writers, |_r, w| w.flush_data())?;
     }
@@ -592,7 +609,7 @@ pub fn pack_deepseek_v41_stage(
     let replicated_bytes = stats.first().map_or(0, |s| s.replicated_bytes);
     let elapsed_s = t0.elapsed().as_secs_f64();
 
-    let stage_meta = json!({
+    let mut stage_meta = json!({
         "model_arch": arch,
         "model_dir": model_dir.display().to_string(),
         "pp_size": pp,
@@ -602,18 +619,41 @@ pub fn pack_deepseek_v41_stage(
         "start_layer": start_layer,
         "end_layer": end_layer,
         "num_experts": num_experts,
+        "routed_experts_in_onecw": include_routed_experts,
         "dedup_replicated": opts.dedup_replicated,
         "shard_lm_head": shard_lm_head,
         "total_disk_bytes": total_disk,
         "pack_elapsed_s": (elapsed_s * 1000.0).round() / 1000.0,
         "copied_files": copied,
     });
+    if let Some(ref exl3_dir) = exl3_source_dir {
+        stage_meta["quant_scheme"] = json!("exl3");
+        stage_meta["exl3_source_dir"] = json!(exl3_dir);
+        // Propagate EXL3 quantization_config into out_dir/config.json so `onecat-plan`
+        // selects `QuantScheme::Exl3` while keeping native FP8/BF16 dense/MTP weights in .1cw.
+        let out_cfg_path = out_dir.join("config.json");
+        if let Ok(mut out_cfg) = fs::read_to_string(&out_cfg_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .ok_or(())
+        {
+            let exl3_qcfg = fs::read_to_string(Path::new(exl3_dir).join("config.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v.get("quantization_config").cloned())
+                .unwrap_or_else(|| json!({ "quant_method": "exl3", "codebook": "mul1" }));
+            if let Some(obj) = out_cfg.as_object_mut() {
+                obj.insert("quantization_config".to_string(), exl3_qcfg);
+                let _ = fs::write(&out_cfg_path, serde_json::to_vec_pretty(&out_cfg)?);
+            }
+        }
+    }
     fs::write(
         out_dir.join("stage_info.json"),
         serde_json::to_vec_pretty(&stage_meta)?,
     )?;
 
-    // Optional paired DSpark5 sidecar packing (placed in sibling `dsv41_dspark` directory).
+    // Optional paired DSpark5 sidecar packing (explicit --dspark-dir or embedded native mtp.0..2).
     let mut has_dspark = false;
     if let Some(ref dspark_src) = opts.dspark_dir {
         let dspark_out = out_dir
@@ -632,6 +672,35 @@ pub fn pack_deepseek_v41_stage(
             },
         )?;
         has_dspark = true;
+    } else if !include_routed_experts
+        && stage + 1 == pp
+        && store.has("mtp.0.main_proj.weight")
+        && store.has("mtp.0.ffn.experts.0.w1.weight")
+    {
+        let dspark_out = out_dir.join("dsv41_dspark");
+        pack_deepseek_v41_dspark(
+            model_dir,
+            &dspark_out,
+            &DsparkPackOptions {
+                tp_size: tp,
+                embed_from: if pp > 1 {
+                    Some(model_dir.to_path_buf())
+                } else {
+                    None
+                },
+                dedup_replicated: opts.dedup_replicated,
+                checksum: opts.checksum,
+                skip_verify: opts.skip_verify,
+            },
+        )?;
+        has_dspark = true;
+    }
+    if has_dspark {
+        stage_meta["has_dspark"] = json!(true);
+        fs::write(
+            out_dir.join("stage_info.json"),
+            serde_json::to_vec_pretty(&stage_meta)?,
+        )?;
     }
 
     Ok(PackSummary {
