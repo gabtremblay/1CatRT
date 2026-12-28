@@ -13953,6 +13953,56 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMoeExl3ReconstructDesc, k2),
     ),
     (
+        "OnecatMoeExl3ReconstructExpertDesc",
+        None,
+        size_of::<ffi::OnecatMoeExl3ReconstructExpertDesc>(),
+    ),
+    (
+        "OnecatMoeExl3ReconstructExpertDesc",
+        Some("w1_out_fp16"),
+        offset_of!(ffi::OnecatMoeExl3ReconstructExpertDesc, w1_out_fp16),
+    ),
+    (
+        "OnecatMoeExl3ReconstructExpertDesc",
+        Some("w3_out_fp16"),
+        offset_of!(ffi::OnecatMoeExl3ReconstructExpertDesc, w3_out_fp16),
+    ),
+    (
+        "OnecatMoeExl3ReconstructExpertDesc",
+        Some("w2_out_fp16"),
+        offset_of!(ffi::OnecatMoeExl3ReconstructExpertDesc, w2_out_fp16),
+    ),
+    (
+        "OnecatMoeExl3ReconstructExpertDesc",
+        Some("w1_trellis"),
+        offset_of!(ffi::OnecatMoeExl3ReconstructExpertDesc, w1_trellis),
+    ),
+    (
+        "OnecatMoeExl3ReconstructExpertDesc",
+        Some("w3_trellis"),
+        offset_of!(ffi::OnecatMoeExl3ReconstructExpertDesc, w3_trellis),
+    ),
+    (
+        "OnecatMoeExl3ReconstructExpertDesc",
+        Some("w2_trellis"),
+        offset_of!(ffi::OnecatMoeExl3ReconstructExpertDesc, w2_trellis),
+    ),
+    (
+        "OnecatMoeExl3ReconstructExpertDesc",
+        Some("kb_w13"),
+        offset_of!(ffi::OnecatMoeExl3ReconstructExpertDesc, kb_w13),
+    ),
+    (
+        "OnecatMoeExl3ReconstructExpertDesc",
+        Some("nb_w13"),
+        offset_of!(ffi::OnecatMoeExl3ReconstructExpertDesc, nb_w13),
+    ),
+    (
+        "OnecatMoeExl3ReconstructExpertDesc",
+        Some("k2"),
+        offset_of!(ffi::OnecatMoeExl3ReconstructExpertDesc, k2),
+    ),
+    (
         "OnecatMoeExl3PrefillGatherDesc",
         None,
         size_of::<ffi::OnecatMoeExl3PrefillGatherDesc>(),

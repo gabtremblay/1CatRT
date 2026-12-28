@@ -917,44 +917,31 @@ OnecatStatus p2p_all_to_all(OnecatComm comm, const void* send_buf,
     return ONECAT_OK;
   }
 
-  // Non-P2P host-coordinated fallback.
+  // Fallback for non-P2P topologies.
   uint64_t ggen = 0;
   if (!g.gather_barrier.arrive_and_wait(W, &ggen)) return ONECAT_ERR_COMM;
   const int ev_slot = static_cast<int>(ggen & 1u);
   g.gather_send_ptrs[self] = send_buf;
-  ONECAT_CUDA_CHECK(
-      cudaEventRecord(g.gather_ready_ev[ev_slot][self], cu_stream));
+  ONECAT_CUDA_CHECK(cudaEventRecord(g.gather_ready_ev[ev_slot][self], cu_stream));
   if (!g.gather_barrier.arrive_and_wait(W)) return ONECAT_ERR_COMM;
   uint8_t* dst_base = static_cast<uint8_t*>(recv_buf);
   for (int32_t p = 0; p < W; ++p) {
     uint8_t* dst_slice = dst_base + static_cast<size_t>(p) * slice_bytes;
     if (p == self) {
-      const uint8_t* src_slice =
-          static_cast<const uint8_t*>(send_buf) +
-          static_cast<size_t>(self) * slice_bytes;
+      const uint8_t* src_slice = static_cast<const uint8_t*>(send_buf) + static_cast<size_t>(self) * slice_bytes;
       if (dst_slice != src_slice) {
-        ONECAT_CUDA_CHECK(cudaMemcpyAsync(dst_slice, src_slice, slice_bytes,
-                                          cudaMemcpyDeviceToDevice, cu_stream));
+        ONECAT_CUDA_CHECK(cudaMemcpyAsync(dst_slice, src_slice, slice_bytes, cudaMemcpyDeviceToDevice, cu_stream));
       }
     } else {
-      const uint8_t* peer_src =
-          static_cast<const uint8_t*>(g.gather_send_ptrs[p]) +
-          static_cast<size_t>(self) * slice_bytes;
-      ONECAT_CUDA_CHECK(
-          cudaStreamWaitEvent(cu_stream, g.gather_ready_ev[ev_slot][p], 0));
-      ONECAT_CUDA_CHECK(cudaMemcpyPeerAsync(dst_slice, comm->device_id,
-                                            peer_src, g.device_ids[p],
-                                            slice_bytes, cu_stream));
+      const uint8_t* peer_src = static_cast<const uint8_t*>(g.gather_send_ptrs[p]) + static_cast<size_t>(self) * slice_bytes;
+      ONECAT_CUDA_CHECK(cudaStreamWaitEvent(cu_stream, g.gather_ready_ev[ev_slot][p], 0));
+      ONECAT_CUDA_CHECK(cudaMemcpyPeerAsync(dst_slice, comm->device_id, peer_src, g.device_ids[p], slice_bytes, cu_stream));
     }
   }
-  ONECAT_CUDA_CHECK(
-      cudaEventRecord(g.gather_done_ev[ev_slot][self], cu_stream));
+  ONECAT_CUDA_CHECK(cudaEventRecord(g.gather_done_ev[ev_slot][self], cu_stream));
   if (!g.gather_barrier.arrive_and_wait(W)) return ONECAT_ERR_COMM;
   for (int32_t p = 0; p < W; ++p) {
-    if (p != self) {
-      ONECAT_CUDA_CHECK(
-          cudaStreamWaitEvent(cu_stream, g.gather_done_ev[ev_slot][p], 0));
-    }
+    if (p != self) ONECAT_CUDA_CHECK(cudaStreamWaitEvent(cu_stream, g.gather_done_ev[ev_slot][p], 0));
   }
   return ONECAT_OK;
 }
@@ -1456,6 +1443,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       onecat::comm::preload_comm_direct_push_module(world_size);
       onecat::comm::preload_comm_sandwich_norm_module(world_size);
       onecat::comm::preload_comm_prefill_sandwich_module(world_size);
+      onecat::comm::preload_comm_reduce_scatter_module(world_size);
       if (group->hmx8.enabled) onecat::comm::preload_comm_hmx8_module();
       if (world_size == 8) {
         onecat::comm::preload_comm_bridge8_module();

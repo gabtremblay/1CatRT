@@ -6,8 +6,7 @@ use std::sync::Mutex;
 
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
-use onecat_ops::mla as ops_mla;
-use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, Event, PinnedBuf, Session, Stream};
+use onecat_ops::{Comm, DevicePtr, Event, Session, Stream};
 use onecat_plan::{AccelDecision, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy};
 use onecat_weights::WeightArena;
 use tracing::info;
@@ -22,8 +21,7 @@ use super::engram_host::{EngramDmaRing, load_shared_engram_host};
 use super::types::{
     DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, DSV41_CAND_TOPK_BLOCKS,
     DSV41_DCP_CHUNK_ROWS, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_INDEX_TOPK,
-    DSV41_PREFIX_SNAPSHOT_SLOTS_MAX, PP_ASYNC_MAX_TOKENS, PipelineStageConfig,
-    dsv41_engram_channel,
+    DSV41_PREFIX_SNAPSHOT_SLOTS_MAX, PipelineStageConfig, dsv41_engram_channel,
 };
 use super::weights::{BoundStageLayers, StageKvTopology, bind_stage_layers, prepack_stage_weights};
 use super::{DeepseekV41Rank, EngramChannel};
@@ -268,65 +266,106 @@ impl DeepseekV41Rank {
 
         // Dual RoPE caches: window (base=10k) and compressed (base=160k YaRN).
         let max_rope_pos = plan.max_context.max(16384) as i32;
-        let window_rope_cache = sess.alloc_buffer((max_rope_pos as usize) * 64 * 4)?;
-        let compressed_rope_cache = sess.alloc_buffer((max_rope_pos as usize) * 64 * 4)?;
-        ops_mla::rope_init_cache(
-            DeviceMutPtr::from_buf(&window_rope_cache),
-            max_rope_pos,
-            false,
-            stream,
-        )?;
-        ops_mla::rope_init_cache(
-            DeviceMutPtr::from_buf(&compressed_rope_cache),
-            max_rope_pos,
-            true,
-            stream,
-        )?;
+        let (window_rope_cache, compressed_rope_cache) =
+            super::spec_single::alloc_dsv41_rope_caches(sess, max_rope_pos, stream)?;
 
         // Allocate scratch buffers BEFORE KV caches so we can size KV caches to actual free VRAM!
-        let d_hidden_fp32 =
-            sess.alloc_buffer(max_step_tokens * (hc_count as usize) * (hidden_size as usize) * 4)?;
-        let d_pre_a = sess.alloc_buffer(max_step_tokens * 4 * 4)?;
-        let d_pre_b = sess.alloc_buffer(max_step_tokens * 4 * 4)?;
-        let d_post_fp32 = sess.alloc_buffer(max_step_tokens * 4 * 4)?;
-        let d_comb_fp32 = sess.alloc_buffer(max_step_tokens * 16 * 4)?;
-        let hc_ws_floats = (max_step_tokens * 160).max(max_step_tokens + 64 * 80 * 26);
-        let d_hc_mixes_ws = sess.alloc_buffer(hc_ws_floats * 4)?;
-
-        let d_block_in = sess.alloc_buffer(max_step_tokens * (hidden_size as usize) * 2)?;
-        let d_block_out_fp16 = sess.alloc_buffer(max_step_tokens * (hidden_size as usize) * 2)?;
-        let d_block_out_fp32 = sess.alloc_buffer(max_step_tokens * (hidden_size as usize) * 4)?;
-        let d_q_latent = sess.alloc_buffer(max_step_tokens * (q_lora_rank as usize) * 2)?;
-        let d_q_full = sess.alloc_buffer(max_step_tokens * (q_flat_dim as usize) * 2)?;
-        let d_kv_latent = sess.alloc_buffer(max_step_tokens * (kv_lora_rank as usize) * 2)?;
-        let d_comp_latent = sess.alloc_buffer(max_step_tokens * (kv_lora_rank as usize) * 2)?;
-        let alloc_if = |cond: bool, bytes: usize| sess.alloc_buffer(if cond { bytes } else { 0 });
-        let d_c2_kv_fp32 = alloc_if(num_c2_states > 0, max_step_tokens * 512 * 4)?;
-        let d_c2_score_fp32 = alloc_if(num_c2_states > 0, max_step_tokens * 512 * 4)?;
         let max_verify_tokens =
             (max_batch * DSPARK_VERIFY_K).max(DSPARK_MAX_DRAFT_BATCH * DSPARK_BLOCK_SIZE);
-        let mut c2_verify_hists = Vec::with_capacity(num_c2_states);
-        let mut c2_slot_hists = Vec::with_capacity(num_c2_states);
-        for _ in 0..num_c2_states {
-            c2_verify_hists.push(sess.alloc_zeroed(max_verify_tokens * 2 * 512 * 4, stream)?);
-            // Only active sequence slots `[0..=dummy_state_slot]` use verify rollback history.
-            c2_slot_hists.push(
-                sess.alloc_zeroed(active_state_slots * DSPARK_VERIFY_K * 2 * 512 * 4, stream)?,
-            );
-        }
-        let max_kv_copy_pairs = (max_batch * 2).max(16);
-        let d_kv_copy_src = sess.alloc_zeroed(max_kv_copy_pairs * 4, stream)?;
-        let d_kv_copy_dst = sess.alloc_zeroed(max_kv_copy_pairs * 4, stream)?;
-        let h_kv_copy_src = PinnedBuf::zeroed(max_kv_copy_pairs)?;
-        let h_kv_copy_dst = PinnedBuf::zeroed(max_kv_copy_pairs)?;
+        let hc_sp_enabled = super::hc_sp::hc_sp_is_enabled(tp_size, pp_size, max_step_tokens);
+        let padded_max_step_tokens = if hc_sp_enabled {
+            max_step_tokens.next_multiple_of(tp_size)
+        } else {
+            max_step_tokens
+        };
+        let hc_sp_max_rows = if hc_sp_enabled {
+            (padded_max_step_tokens / tp_size)
+                .max(64)
+                .max(max_verify_tokens)
+        } else {
+            max_step_tokens
+        };
+        let d_hidden_fp32 =
+            sess.alloc_buffer(hc_sp_max_rows * (hc_count as usize) * (hidden_size as usize) * 4)?;
+        let d_pre_a = sess.alloc_buffer(hc_sp_max_rows * 4 * 4)?;
+        let d_pre_b = sess.alloc_buffer(hc_sp_max_rows * 4 * 4)?;
+        let d_post_fp32 = sess.alloc_buffer(hc_sp_max_rows * 4 * 4)?;
+        let d_comb_fp32 = sess.alloc_buffer(hc_sp_max_rows * 16 * 4)?;
+        let hc_ws_floats = (hc_sp_max_rows * 160).max(hc_sp_max_rows + 64 * 80 * 26);
+        let d_hc_mixes_ws = sess.alloc_buffer(hc_ws_floats * 4)?;
 
+        let alloc_if = |cond: bool, bytes: usize| sess.alloc_buffer(if cond { bytes } else { 0 });
+        let d_block_in = sess.alloc_buffer(padded_max_step_tokens * (hidden_size as usize) * 2)?;
+        let d_q_full = sess.alloc_buffer(max_step_tokens * (q_flat_dim as usize) * 2)?;
         let d_attn_out = sess.alloc_buffer(max_step_tokens * (q_flat_dim as usize) * 2)?;
-        let d_o_mid = sess.alloc_buffer(max_step_tokens * (wo_a_out_dim as usize) * 2)?;
+        let d_kv_latent = sess.alloc_buffer(max_step_tokens * (kv_lora_rank as usize) * 2)?;
+        let (sh_gu, sh_mid) = (
+            max_step_tokens * 4 * (shared_inter_local as usize),
+            max_step_tokens * 2 * (shared_inter_local as usize),
+        );
+        let sh_mid_off = sh_gu.next_multiple_of(256);
+        let alias_sh = d_q_full.len() >= sh_mid_off + sh_mid;
+        let scratch_aliases = super::hc_sp::PrefillScratchAliases::compute(
+            max_step_tokens,
+            padded_max_step_tokens,
+            hidden_size as usize,
+            q_lora_rank as usize,
+            kv_lora_rank as usize,
+            wo_a_out_dim as usize,
+            idx_dim as usize,
+            num_experts as usize,
+            num_c2_states,
+            local_o_groups == 2 && local_q_heads == 16,
+            d_q_full.len(),
+            d_attn_out.len(),
+            alias_sh,
+            sh_mid_off + sh_mid,
+        );
+        let d_block_out_fp32 = sess.alloc_buffer(scratch_aliases.block_out_fp32_alloc_bytes)?;
+        let d_q_latent = alloc_if(
+            !scratch_aliases.q_latent_aliased,
+            max_step_tokens * (q_lora_rank as usize) * 2,
+        )?;
+        let d_comp_latent = alloc_if(
+            !scratch_aliases.comp_latent_aliased,
+            max_step_tokens * (kv_lora_rank as usize) * 2,
+        )?;
+        let d_c2_kv_fp32 = alloc_if(
+            num_c2_states > 0 && !scratch_aliases.c2_kv_aliased,
+            max_step_tokens * 512 * 4,
+        )?;
+        let d_c2_score_fp32 = alloc_if(
+            num_c2_states > 0 && !scratch_aliases.c2_score_aliased,
+            max_step_tokens * 512 * 4,
+        )?;
+        let super::spec_single::VerifyCopyScratch {
+            c2_verify_hists,
+            c2_slot_hists,
+            d_kv_copy_src,
+            d_kv_copy_dst,
+            h_kv_copy_src,
+            h_kv_copy_dst,
+        } = super::spec_single::alloc_dsv41_verify_scratch(
+            sess,
+            num_c2_states,
+            max_verify_tokens,
+            active_state_slots,
+            max_batch,
+            stream,
+        )?;
+
+        let d_o_mid = alloc_if(
+            !scratch_aliases.o_mid_aliased,
+            max_step_tokens * (wo_a_out_dim as usize) * 2,
+        )?;
         let has_any_indexer = layers.iter().any(|l| l.indexer.is_some());
         let idx_q_row = (local_idx_heads as usize) * (idx_dim as usize) * 2;
         let idx_qw_row = idx_q_row + (local_idx_heads as usize) * 4;
         let d_idx_q = alloc_if(has_any_indexer, max_step_tokens * idx_qw_row)?;
-        let d_idx_k = sess.alloc_buffer(max_step_tokens * (idx_dim as usize) * 2)?;
+        let d_idx_k = alloc_if(
+            !scratch_aliases.idx_k_aliased,
+            max_step_tokens * (idx_dim as usize) * 2,
+        )?;
         let d_idx_q_weights = alloc_if(
             has_any_indexer,
             max_step_tokens * (local_idx_heads as usize) * 4,
@@ -344,16 +383,14 @@ impl DeepseekV41Rank {
         let d_idx_owned_lb = alloc_if(has_any_indexer, max_batch * max_blocks_per_seq_cap * 4)?;
         let d_idx_owned_counts = alloc_if(has_any_indexer, max_batch * 4)?;
         let max_topk_pairs = (DSV41_CAND_TOPK_BLOCKS as usize).max(idx_topk as usize);
-        let d_idx_pairs_local = if has_any_indexer && dcp_size > 1 {
-            sess.alloc_buffer(idx_score_chunk_rows * max_topk_pairs * 8)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
-        let d_idx_pairs_ag = if has_any_indexer && dcp_size > 1 {
-            sess.alloc_buffer(dcp_size * idx_score_chunk_rows * max_topk_pairs * 8)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
+        let d_idx_pairs_local = alloc_if(
+            has_any_indexer && dcp_size > 1,
+            idx_score_chunk_rows * max_topk_pairs * 8,
+        )?;
+        let d_idx_pairs_ag = alloc_if(
+            has_any_indexer && dcp_size > 1,
+            dcp_size * idx_score_chunk_rows * max_topk_pairs * 8,
+        )?;
         let d_idx_topk = sess.alloc_zeroed(max_step_tokens * (idx_topk as usize) * 4, stream)?;
         let d_cand_blocks = if has_cand_source_stage
             || has_cand_consumer_stage
@@ -373,29 +410,18 @@ impl DeepseekV41Rank {
         let dcp_o_slice = dcp_chunk * (local_q_heads as usize) * (head_dim as usize) * 2;
         let dcp_slot_bytes =
             (dcp_o_slice + dcp_chunk * (local_q_heads as usize) * 4).next_multiple_of(16);
-        let d_dcp_q_ag = if dcp_size > 1 {
-            sess.alloc_buffer(dcp_size * dcp_o_slice)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
+        let d_dcp_q_ag = alloc_if(dcp_size > 1, dcp_size * dcp_o_slice)?;
         let d_dcp_o_lse_send = sess.alloc_buffer(dcp_size * dcp_slot_bytes)?;
-        let d_dcp_o_lse_recv = if dcp_size > 1 {
-            sess.alloc_buffer(dcp_size * dcp_slot_bytes)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
+        let d_dcp_o_lse_recv = alloc_if(dcp_size > 1, dcp_size * dcp_slot_bytes)?;
 
-        let d_router_logits =
-            sess.alloc_buffer((max_step_tokens * 4).max(48 * 20) * (num_experts as usize))?;
+        let d_router_logits = alloc_if(
+            !scratch_aliases.router_logits_aliased,
+            scratch_aliases.router_logits_bytes,
+        )?;
         let d_expert_ids = sess.alloc_buffer(max_step_tokens * (top_k as usize) * 4)?;
         let d_expert_weights = sess.alloc_buffer(max_step_tokens * (top_k as usize) * 4)?;
-        let d_moe_out_fp32 = sess.alloc_buffer(max_step_tokens * (hidden_size as usize) * 4)?;
-        let (sh_gu, sh_mid) = (
-            max_step_tokens * 4 * (shared_inter_local as usize),
-            max_step_tokens * 2 * (shared_inter_local as usize),
-        );
-        let sh_mid_off = sh_gu.next_multiple_of(256);
-        let alias_sh = d_q_full.len() >= sh_mid_off + sh_mid;
+        let d_moe_out_fp32 =
+            sess.alloc_buffer(padded_max_step_tokens * (hidden_size as usize) * 4)?;
         let d_shared_gate_up = alloc_if(!alias_sh, sh_gu)?;
         let d_shared_mid = alloc_if(!alias_sh, sh_mid)?;
         let shared_mid_alias_off = if alias_sh { sh_mid_off } else { 0 };
@@ -412,61 +438,32 @@ impl DeepseekV41Rank {
             tp_size * engram_gather_chunk_rows * eg_cols * 2,
         )?;
 
-        let has_recv = start_layer > 0;
-        let has_send = end_layer < total_layers;
-        let recv_per_tok = Self::pp_bytes_per_token(
+        let super::pp_io::PpIoBuffers {
+            d_pp_recv,
+            d_pp_send,
+            d_pp_recv_ring,
+            d_pp_send_ring,
+            d_export_kv,
+            d_export_idx_k,
+        } = super::pp_io::alloc_pp_io_buffers(
+            sess,
+            rank,
+            pp_size,
+            start_layer,
+            end_layer,
+            total_layers,
+            max_step_tokens,
             hidden_size as usize,
             hc_count as usize,
+            idx_topk as usize,
             import_kv_source.is_some(),
             import_topk,
-            idx_topk as usize,
             import_cand_blocks,
-        );
-        let send_per_tok = Self::pp_bytes_per_token(
-            hidden_size as usize,
-            hc_count as usize,
             export_kv_source.is_some(),
             export_topk,
-            idx_topk as usize,
             export_cand_blocks,
-        );
-        let d_pp_recv = if has_recv && pp_size > 1 {
-            sess.alloc_zeroed(max_step_tokens * recv_per_tok, stream)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
-        let d_pp_send = if has_send && pp_size > 1 {
-            sess.alloc_zeroed(max_step_tokens * send_per_tok, stream)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
-        let async_pp_tokens = PP_ASYNC_MAX_TOKENS.min(max_step_tokens);
-        let d_pp_recv_ring = if has_recv && pp_size > 1 && rank == 0 {
-            [
-                sess.alloc_zeroed(async_pp_tokens * recv_per_tok, stream)?,
-                sess.alloc_zeroed(async_pp_tokens * recv_per_tok, stream)?,
-            ]
-        } else {
-            [sess.alloc_buffer(0)?, sess.alloc_buffer(0)?]
-        };
-        let d_pp_send_ring = if has_send && pp_size > 1 && rank == 0 {
-            [
-                sess.alloc_zeroed(async_pp_tokens * send_per_tok, stream)?,
-                sess.alloc_zeroed(async_pp_tokens * send_per_tok, stream)?,
-            ]
-        } else {
-            [sess.alloc_buffer(0)?, sess.alloc_buffer(0)?]
-        };
-        let d_export_kv = if export_kv_source.is_some() {
-            sess.alloc_zeroed(max_step_tokens * 512 * 2, stream)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
-        let d_export_idx_k = if export_kv_source.is_some() {
-            sess.alloc_zeroed(max_step_tokens * 128 * 2, stream)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
+            stream,
+        )?;
 
         let has_lm_head = lm_head_weight.is_active();
         let mut lm_head = UnifiedLmHead::new(
@@ -559,6 +556,7 @@ impl DeepseekV41Rank {
         let exl3_bank = super::exl3_loader::maybe_load_exl3_bank(
             is_exl3_hybrid,
             sess,
+            tp_comm,
             model_cfg,
             rank,
             tp_size,
@@ -604,17 +602,14 @@ impl DeepseekV41Rank {
             && (step_io.attach_vision_from_arena(sess, &arena, hidden_size, stream)?
                 || dsv41_vision.is_some());
 
-        let mut comp_kv_i8 = Vec::with_capacity(comp_cache_ratios.len());
-        let mut comp_kv_scales = Vec::with_capacity(comp_cache_ratios.len());
-        let mut k_idx_i8 = Vec::with_capacity(comp_cache_ratios.len());
-        let mut k_idx_scales = Vec::with_capacity(comp_cache_ratios.len());
-        for &r in &comp_cache_ratios {
-            let comp_bs = (block_size / r.max(1)) as usize;
-            comp_kv_i8.push(sess.alloc_zeroed(total_phys_blocks * comp_bs * 512, stream)?);
-            comp_kv_scales.push(sess.alloc_zeroed(total_phys_blocks * comp_bs * 8 * 4, stream)?);
-            k_idx_i8.push(sess.alloc_zeroed(total_phys_blocks * comp_bs * 128, stream)?);
-            k_idx_scales.push(sess.alloc_zeroed(total_phys_blocks * comp_bs * 2 * 4, stream)?);
-        }
+        let (comp_kv_i8, comp_kv_scales, k_idx_i8, k_idx_scales) =
+            super::spec_single::alloc_comp_kv_caches(
+                sess,
+                &comp_cache_ratios,
+                block_size,
+                total_phys_blocks,
+                stream,
+            )?;
 
         ops_mem::stream_sync(stream)?;
         info!(
@@ -724,6 +719,8 @@ impl DeepseekV41Rank {
             h_kv_copy_dst,
             verify_save_c2: false,
             dspark: None,
+            hc_sp_enabled,
+            hc_sp_max_rows,
             d_hidden_fp32,
             d_pre_a,
             d_pre_b,
@@ -731,7 +728,6 @@ impl DeepseekV41Rank {
             d_comb_fp32,
             d_hc_mixes_ws,
             d_block_in,
-            d_block_out_fp16,
             d_block_out_fp32,
             d_q_latent,
             d_q_full,
@@ -765,6 +761,7 @@ impl DeepseekV41Rank {
             d_shared_mid,
             d_shared_out_fp16,
             shared_mid_alias_off,
+            scratch_aliases,
             d_engram_emb,
             d_engram_local,
             d_engram_gathered,

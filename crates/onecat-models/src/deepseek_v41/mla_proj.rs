@@ -102,7 +102,7 @@ impl DeepseekV41Rank {
                     wqb_scales: wqb_s,
                     idx_codes,
                     idx_scales,
-                    q_lat_fp16: DeviceMutPtr::from_buf(&self.d_q_latent),
+                    q_lat_fp16: self.q_latent_mut(),
                     kv_lat_fp16: DeviceMutPtr::from_buf(&self.d_kv_latent),
                     q_out_fp16: DeviceMutPtr::from_buf(&self.d_q_full),
                     idx_out_fp16,
@@ -146,7 +146,10 @@ impl DeepseekV41Rank {
                 let w_codes = [qc.as_ptr(), kvc.as_ptr()];
                 let w_scales = [qs.as_ptr(), kvs.as_ptr()];
                 let w_n = [qn, kvn];
-                let outputs = [self.d_q_latent.as_mut_ptr(), self.d_kv_latent.as_mut_ptr()];
+                let outputs = [
+                    self.q_latent_mut().as_mut_ptr(),
+                    self.d_kv_latent.as_mut_ptr(),
+                ];
                 ops_linear::dense_linear_ex(
                     sess,
                     &OnecatDenseLinearExDesc {
@@ -201,7 +204,7 @@ impl DeepseekV41Rank {
                 wq_a,
                 sess,
                 DevicePtr::from_buf(&self.d_block_in),
-                DeviceMutPtr::from_buf(&self.d_q_latent),
+                self.q_latent_mut(),
                 num_tokens,
                 ws_ptr,
                 ws_bytes,
@@ -225,7 +228,7 @@ impl DeepseekV41Rank {
                     ops_linear::dense_linear_ex_rmsnorm(
                         sess,
                         &OnecatDenseLinearExDesc {
-                            a_fp16: self.d_q_latent.as_ptr(),
+                            a_fp16: self.q_latent_ptr().as_ptr(),
                             w_codes: w_codes.as_ptr(),
                             w_scales: w_scales.as_ptr(),
                             outputs: outputs.as_ptr(),
@@ -262,7 +265,7 @@ impl DeepseekV41Rank {
                     ops_linear::dense_linear_ex_rmsnorm(
                         sess,
                         &OnecatDenseLinearExDesc {
-                            a_fp16: self.d_q_latent.as_ptr(),
+                            a_fp16: self.q_latent_ptr().as_ptr(),
                             w_codes: w_codes.as_ptr(),
                             w_scales: w_scales.as_ptr(),
                             outputs: outputs.as_ptr(),
@@ -295,9 +298,9 @@ impl DeepseekV41Rank {
         if !fused_qnorm_wqb {
             ops_norm::rms_norm_fp16(
                 &OnecatRmsNormDesc {
-                    input: self.d_q_latent.as_ptr(),
+                    input: self.q_latent_ptr().as_ptr(),
                     weight: q_norm.as_ptr(),
-                    output: self.d_q_latent.as_mut_ptr(),
+                    output: self.q_latent_mut().as_mut_ptr(),
                     num_tokens,
                     hidden_size: self.q_lora_rank,
                     eps: DSV41_RMS_EPS,
@@ -325,7 +328,7 @@ impl DeepseekV41Rank {
                     ops_linear::dense_linear_ex(
                         sess,
                         &OnecatDenseLinearExDesc {
-                            a_fp16: self.d_q_latent.as_ptr(),
+                            a_fp16: self.q_latent_ptr().as_ptr(),
                             w_codes: w_codes.as_ptr(),
                             w_scales: w_scales.as_ptr(),
                             outputs: outputs.as_ptr(),
@@ -355,7 +358,7 @@ impl DeepseekV41Rank {
                 linear_forward_fast(
                     wq_b,
                     sess,
-                    DevicePtr::from_buf(&self.d_q_latent),
+                    self.q_latent_ptr(),
                     DeviceMutPtr::from_buf(&self.d_q_full),
                     num_tokens,
                     ws_ptr,
@@ -401,7 +404,7 @@ impl DeepseekV41Rank {
                 wo_a,
                 sess,
                 DevicePtr::from_buf(&self.d_attn_out),
-                DeviceMutPtr::from_buf(&self.d_o_mid),
+                self.o_mid_mut(),
                 num_tokens,
                 ws_ptr,
                 ws_bytes,
@@ -513,7 +516,7 @@ impl DeepseekV41Rank {
             ops_tensor::tensor_concat2_fp16(
                 DevicePtr::from_buf(&self.d_q_full),
                 DevicePtr::from_buf_offset(&self.d_q_full, out_group_bytes),
-                DeviceMutPtr::from_buf(&self.d_o_mid),
+                self.o_mid_mut(),
                 num_tokens,
                 g_out,
                 stream,
@@ -530,7 +533,7 @@ impl DeepseekV41Rank {
                 &w1,
                 sess,
                 DevicePtr::from_buf_offset(&self.d_attn_out, (g_in as usize) * 2),
-                DeviceMutPtr::from_buf_offset(&self.d_o_mid, (g_out as usize) * 2),
+                self.o_mid_mut_at((g_out as usize) * 2),
                 1,
                 DeviceMutPtr::from_buf(&self.d_shared_workspace),
                 self.d_shared_workspace.len(),
@@ -541,7 +544,7 @@ impl DeepseekV41Rank {
                 &w0,
                 sess,
                 DevicePtr::from_buf(&self.d_attn_out),
-                DeviceMutPtr::from_buf(&self.d_o_mid),
+                self.o_mid_mut(),
                 1,
                 ws_ptr,
                 ws_bytes,
@@ -555,8 +558,7 @@ impl DeepseekV41Rank {
             let group_weight = slice_group_weight(g);
             if num_tokens == 1 {
                 let in_ptr = DevicePtr::from_buf_offset(&self.d_attn_out, g * (g_in as usize) * 2);
-                let out_ptr =
-                    DeviceMutPtr::from_buf_offset(&self.d_o_mid, g * (g_out as usize) * 2);
+                let out_ptr = self.o_mid_mut_at(g * (g_out as usize) * 2);
                 linear_forward_fast(
                     &group_weight,
                     sess,
@@ -586,7 +588,7 @@ impl DeepseekV41Rank {
                     &group_weight,
                     sess,
                     DevicePtr::from_buf(&self.d_q_full),
-                    DeviceMutPtr::from_buf(&self.d_q_latent),
+                    self.q_latent_mut(),
                     num_tokens,
                     ws_ptr,
                     ws_bytes,
@@ -594,8 +596,8 @@ impl DeepseekV41Rank {
                 )?;
                 ops_tensor::tensor_slice_copy_fp16(
                     &OnecatSliceCopyDesc {
-                        src: self.d_q_latent.as_ptr(),
-                        dst: self.d_o_mid.as_mut_ptr(),
+                        src: self.q_latent_ptr().as_ptr(),
+                        dst: self.o_mid_mut().as_mut_ptr(),
                         num_rows: num_tokens,
                         copy_cols: g_out,
                         src_stride: g_out,
@@ -655,8 +657,8 @@ impl DeepseekV41Rank {
                 w1_scales: s1,
                 w2_codes: c2,
                 w2_scales: s2,
-                mid_fp16: DeviceMutPtr::from_buf(&self.d_o_mid),
-                out_fp16: DeviceMutPtr::from_buf(&self.d_block_out_fp16),
+                mid_fp16: self.o_mid_mut(),
+                out_fp16: self.block_out_fp16_mut(),
                 ws_part_fp32: DeviceMutPtr::from_buf(&self.d_workspace),
                 ws_bytes: self.d_workspace.len(),
                 m: num_tokens,

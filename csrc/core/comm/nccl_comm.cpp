@@ -56,6 +56,8 @@ struct NcclApi {
                             ncclComm_t, cudaStream_t) = nullptr;
   ncclResult_t (*allGather)(const void*, void*, size_t, ncclDataType_t,
                             ncclComm_t, cudaStream_t) = nullptr;
+  ncclResult_t (*reduceScatter)(const void*, void*, size_t, ncclDataType_t,
+                                ncclRedOp_t, ncclComm_t, cudaStream_t) = nullptr;
   ncclResult_t (*send)(const void*, size_t, ncclDataType_t, int, ncclComm_t,
                        cudaStream_t) = nullptr;
   ncclResult_t (*recv)(void*, size_t, ncclDataType_t, int, ncclComm_t,
@@ -121,6 +123,7 @@ OnecatStatus ensure_nccl_loaded() {
                   load_sym(handle, "ncclAllReduce", api.allReduce) &&
                   load_sym(handle, "ncclBroadcast", api.broadcast) &&
                   load_sym(handle, "ncclAllGather", api.allGather) &&
+                  load_sym(handle, "ncclReduceScatter", api.reduceScatter) &&
                   load_sym(handle, "ncclSend", api.send) &&
                   load_sym(handle, "ncclRecv", api.recv) &&
                   load_sym(handle, "ncclGroupStart", api.groupStart) &&
@@ -467,6 +470,55 @@ OnecatStatus onecat_comm_all_gather(OnecatComm comm, const void* send_buf,
                                      static_cast<ncclComm_t>(comm->nccl_comm),
                                      onecat::detail::unwrap_stream(stream)),
                     "ncclAllGather");
+}
+
+OnecatStatus onecat_comm_reduce_scatter(OnecatComm comm, const void* send_buf,
+                                        void* recv_buf, size_t recv_count,
+                                        OnecatDtype dtype, OnecatStream stream) {
+  if (!comm) {
+    onecat::detail::set_last_error("onecat_comm_reduce_scatter: comm is NULL");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (recv_count == 0) {
+    return ONECAT_OK;
+  }
+  if (!send_buf || !recv_buf) {
+    onecat::detail::set_last_error(
+        "onecat_comm_reduce_scatter: send_buf or recv_buf is NULL");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (dtype != ONECAT_DTYPE_FP16 && dtype != ONECAT_DTYPE_FP32) {
+    onecat::detail::set_last_error(
+        "onecat_comm_reduce_scatter: unsupported dtype %d (expected FP16/FP32)",
+        static_cast<int>(dtype));
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  const size_t elem_bytes = onecat::comm::dtype_element_bytes(dtype);
+  if (comm->backend == onecat::comm::CommBackend::SINGLE_GPU) {
+    if (send_buf != recv_buf) {
+      return onecat_memcpy_d2d_async(recv_buf, send_buf,
+                                     recv_count * elem_bytes, stream);
+    }
+    return ONECAT_OK;
+  }
+  if (comm->backend == onecat::comm::CommBackend::LOCAL_P2P) {
+    return onecat::comm::p2p_reduce_scatter(comm, send_buf, recv_buf,
+                                            recv_count, dtype, stream);
+  }
+  ncclDataType_t nccl_dt = ncclFloat16;
+  if (!to_nccl_dtype(dtype, &nccl_dt)) {
+    onecat::detail::set_last_error(
+        "onecat_comm_reduce_scatter: cannot map dtype %d to NCCL",
+        static_cast<int>(dtype));
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  onecat::detail::ScopedDevice sd(comm->device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  return check_nccl(g_nccl.reduceScatter(send_buf, recv_buf, recv_count,
+                                         nccl_dt, ncclSum,
+                                         static_cast<ncclComm_t>(comm->nccl_comm),
+                                         onecat::detail::unwrap_stream(stream)),
+                    "ncclReduceScatter");
 }
 
 OnecatStatus onecat_comm_all_to_all(OnecatComm comm, const void* send_buf,

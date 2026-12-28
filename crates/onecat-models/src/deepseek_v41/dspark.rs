@@ -148,8 +148,8 @@ impl DeepseekV41Rank {
                 linear_forward_fast(
                     &layer.wo_b,
                     sess,
-                    DevicePtr::from_buf(&self.d_o_mid),
-                    DeviceMutPtr::from_buf(&self.d_block_out_fp16),
+                    self.o_mid_ptr(),
+                    self.block_out_fp16_mut(),
                     t,
                     ws_ptr,
                     ws_bytes,
@@ -161,8 +161,8 @@ impl DeepseekV41Rank {
             if self.tp_size > 1 && !fuse_ll_ar_mhc {
                 ops_comm::all_reduce(
                     require_comm(tp_comm, "DSpark5 attn all_reduce")?,
-                    DevicePtr::from_buf(&self.d_block_out_fp16),
-                    DeviceMutPtr::from_buf(&self.d_block_out_fp16),
+                    self.block_out_fp16_ptr(),
+                    self.block_out_fp16_mut(),
                     hidden_elems,
                     OnecatDtype::ONECAT_DTYPE_FP16,
                     stream,
@@ -171,7 +171,7 @@ impl DeepseekV41Rank {
 
             self.run_mhc_transition(
                 fused_ar_comm,
-                DevicePtr::from_buf(&self.d_block_out_fp16),
+                self.block_out_fp16_ptr(),
                 DevicePtr::from_buf(&self.d_pre_b),
                 layer.ffn_norm,
                 &layer.hc_ffn,
@@ -265,7 +265,7 @@ impl DeepseekV41Rank {
                     hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),
                     pre_fp32: DevicePtr::from_buf(&self.d_pre_a).as_typed_ptr::<f32>(),
                     norm_w_fp16: dspark.final_norm.as_ptr(),
-                    out_fp16: self.d_block_out_fp16.as_mut_ptr(),
+                    out_fp16: self.block_out_fp16_mut().as_mut_ptr(),
                     num_tokens: t,
                     hidden_size: self.hidden_size,
                     eps: DSV41_RMS_EPS,
@@ -281,7 +281,7 @@ impl DeepseekV41Rank {
             for s in 0..batch_size {
                 ops_mem::memcpy_d2d_async(
                     DeviceMutPtr::from_buf_offset(&self.d_block_in, s * keep_bytes),
-                    DevicePtr::from_buf_offset(&self.d_block_out_fp16, s * src_stride),
+                    self.block_out_fp16_ptr_at(s * src_stride),
                     keep_bytes,
                     stream,
                 )?;
@@ -291,7 +291,7 @@ impl DeepseekV41Rank {
                 (batch_size * steps) as i32,
             )
         } else {
-            (DevicePtr::from_buf(&self.d_block_out_fp16), t)
+            (self.block_out_fp16_ptr(), t)
         };
         self.lm_head.project_qpn4_logits_only(
             sess, lm_in_ptr, lm_rows, ws_ptr, ws_bytes, 0, 4096, stream,

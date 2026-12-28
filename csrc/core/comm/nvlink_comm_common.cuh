@@ -1179,6 +1179,7 @@ void preload_comm_fused_norm_module(int world_size);
 void preload_comm_direct_push_module(int world_size);
 void preload_comm_sandwich_norm_module(int world_size);
 void preload_comm_prefill_sandwich_module(int world_size);
+void preload_comm_reduce_scatter_module(int world_size);
 void preload_comm_bridge8_module();
 
 // Dual-island 8-GPU NVLink bridge collectives (implemented in nvlink_bridge8.cu).
@@ -1401,5 +1402,8 @@ bool p2p_hmx8_try_all_reduce(OnecatComm comm, const void* send_buf, void* recv_b
 bool p2p_hmx8_try_all_gather(OnecatComm comm, const void* send_buf, void* recv_buf,
                              size_t send_count, OnecatDtype dtype, OnecatStream stream,
                              OnecatStatus* out_status);
+bool p2p_hmx8_try_reduce_scatter(OnecatComm comm, const void* send_buf, void* recv_buf,
+                                 size_t recv_count, OnecatDtype dtype, OnecatStream stream,
+                                 OnecatStatus* out_status);
 
 }  // namespace onecat::comm

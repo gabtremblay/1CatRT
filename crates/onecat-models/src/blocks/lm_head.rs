@@ -427,8 +427,30 @@ impl UnifiedLmHead {
         validate_bounds: bool,
         stream: OnecatStream,
     ) -> Result<(DevicePtr, i32)> {
+        self.select_lm_input_at(
+            d_hidden,
+            0,
+            num_seqs,
+            num_tokens,
+            logit_token_indices,
+            validate_bounds,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_lm_input_at(
+        &self,
+        d_hidden: &DeviceBuffer,
+        base_off: usize,
+        num_seqs: i32,
+        num_tokens: i32,
+        logit_token_indices: Option<&[i32]>,
+        validate_bounds: bool,
+        stream: OnecatStream,
+    ) -> Result<(DevicePtr, i32)> {
         if num_tokens == num_seqs && logit_token_indices.is_none() {
-            return Ok((DevicePtr::from_buf(d_hidden), num_seqs));
+            return Ok((DevicePtr::from_buf_offset(d_hidden, base_off), num_seqs));
         }
         let Some(indices) = logit_token_indices else {
             if validate_bounds {
@@ -451,7 +473,7 @@ impl UnifiedLmHead {
             }
             ops_mem::memcpy_d2d_async(
                 DeviceMutPtr::from_buf_offset(&self.d_last_hidden, dst_row * row_bytes),
-                DevicePtr::from_buf_offset(d_hidden, (src_tok as usize) * row_bytes),
+                DevicePtr::from_buf_offset(d_hidden, base_off + (src_tok as usize) * row_bytes),
                 row_bytes,
                 stream,
             )?;

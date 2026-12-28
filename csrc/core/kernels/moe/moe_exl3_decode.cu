@@ -166,6 +166,87 @@ __global__ __launch_bounds__(256) void reconstruct_inner_fp16_kernel(
   }
 }
 
+template <int K2>
+__global__ __launch_bounds__(256) void reconstruct_expert_fp16_kernel(
+    half* __restrict__ w1_out, half* __restrict__ w3_out,
+    half* __restrict__ w2_out, const uint16_t* __restrict__ w1_tr,
+    const uint16_t* __restrict__ w3_tr, const uint16_t* __restrict__ w2_tr,
+    int kb_w13, int nb_w13, int x13, int n13_blocks, int x2) {
+  constexpr int WORDS = 4 * K2;
+  constexpr int W_U16 = 8 * K2;
+
+  const int bid = blockIdx.x;
+  half* out_fp16;
+  const uint16_t* trellis;
+  int kb;
+  int nb;
+  int bk;
+  int bn_base;
+  if (bid < n13_blocks) {
+    out_fp16 = w1_out;
+    trellis = w1_tr;
+    kb = kb_w13;
+    nb = nb_w13;
+    bk = bid / x13;
+    bn_base = (bid - bk * x13) * 8;
+  } else if (bid < 2 * n13_blocks) {
+    const int local = bid - n13_blocks;
+    out_fp16 = w3_out;
+    trellis = w3_tr;
+    kb = kb_w13;
+    nb = nb_w13;
+    bk = local / x13;
+    bn_base = (local - bk * x13) * 8;
+  } else {
+    const int local = bid - 2 * n13_blocks;
+    out_fp16 = w2_out;
+    trellis = w2_tr;
+    kb = nb_w13;
+    nb = kb_w13;
+    bk = local / x2;
+    bn_base = (local - bk * x2) * 8;
+  }
+
+  const int tid = threadIdx.x;
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+  const int bn = bn_base + warp_id;
+
+  __shared__ uint32_t s_packed[8][WORDS];
+  __shared__ half2 s_tile_t[8][16][8];
+
+  if (bn < nb) {
+    const uint16_t* tile_u16 =
+        trellis + (static_cast<int64_t>(bk) * nb + bn) * W_U16;
+    const uint32_t* tile_u32 = reinterpret_cast<const uint32_t*>(tile_u16);
+#pragma unroll
+    for (int i = lane; i < WORDS; i += 32) {
+      s_packed[warp_id][i] = __ldg(tile_u32 + i);
+    }
+    __syncwarp();
+
+    const DqLaneMeta<K2> meta(lane);
+    half2 f00, f01, f10, f11;
+    dq8_mul1<K2>(s_packed[warp_id], meta, f00, f01, f10, f11);
+
+    const int col0 = lane >> 2;
+    const int col1 = col0 + 8;
+    const int r2 = lane & 3;
+    s_tile_t[warp_id][col0][r2] = f00;
+    s_tile_t[warp_id][col0][r2 + 4] = f01;
+    s_tile_t[warp_id][col1][r2] = f10;
+    s_tile_t[warp_id][col1][r2 + 4] = f11;
+    __syncwarp();
+
+    const int col = lane >> 1;
+    const int half_k = lane & 1;
+    const int4 val = reinterpret_cast<const int4*>(&s_tile_t[warp_id][col][half_k * 4])[0];
+    int4* dst_i4 = reinterpret_cast<int4*>(out_fp16) +
+                   (static_cast<int64_t>(bn * 16 + col) * kb + bk) * 2 + half_k;
+    *dst_i4 = val;
+  }
+}
+
 __global__ void prefill_w13_epilogue_swiglu_w2_in_kernel(
     half* __restrict__ inter_rot, const half* __restrict__ g_rot,
     const half* __restrict__ u_rot, const float* __restrict__ w_e,
@@ -785,6 +866,50 @@ OnecatStatus onecat_moe_exl3_reconstruct_fp16(
     default:
       onecat::detail::set_last_error(
           "onecat_moe_exl3_reconstruct_fp16: unsupported k2=%d", desc->k2);
+      return ONECAT_ERR_UNSUPPORTED;
+  }
+  ONECAT_CUDA_CHECK(cudaGetLastError());
+  return ONECAT_OK;
+}
+
+OnecatStatus onecat_moe_exl3_reconstruct_expert_fp16(
+    const OnecatMoeExl3ReconstructExpertDesc* desc, OnecatStream stream) {
+  if (!desc || !desc->w1_out_fp16 || !desc->w3_out_fp16 || !desc->w2_out_fp16 ||
+      !desc->w1_trellis || !desc->w3_trellis || !desc->w2_trellis ||
+      desc->kb_w13 <= 0 || desc->nb_w13 <= 0) {
+    onecat::detail::set_last_error(
+        "onecat_moe_exl3_reconstruct_expert_fp16: invalid descriptor");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice sd(onecat::detail::unwrap_stream_device(stream));
+  ONECAT_CUDA_CHECK(sd.err);
+  cudaStream_t cs = onecat::detail::unwrap_stream(stream);
+  const int x13 = (desc->nb_w13 + 7) / 8;
+  const int n13 = x13 * desc->kb_w13;
+  const int x2 = (desc->kb_w13 + 7) / 8;
+  const int n2 = x2 * desc->nb_w13;
+  dim3 grid(2 * n13 + n2, 1, 1);
+  auto* w1 = reinterpret_cast<half*>(desc->w1_out_fp16);
+  auto* w3 = reinterpret_cast<half*>(desc->w3_out_fp16);
+  auto* w2 = reinterpret_cast<half*>(desc->w2_out_fp16);
+  auto launch = [&]<int K2>() {
+    onecat::exl3::reconstruct_expert_fp16_kernel<K2><<<grid, 256, 0, cs>>>(
+        w1, w3, w2, desc->w1_trellis, desc->w3_trellis, desc->w2_trellis,
+        desc->kb_w13, desc->nb_w13, x13, n13, x2);
+  };
+  switch (desc->k2) {
+    case 2: launch.template operator()<2>(); break;
+    case 3: launch.template operator()<3>(); break;
+    case 4: launch.template operator()<4>(); break;
+    case 5: launch.template operator()<5>(); break;
+    case 6: launch.template operator()<6>(); break;
+    case 7: launch.template operator()<7>(); break;
+    case 8: launch.template operator()<8>(); break;
+    case 10: launch.template operator()<10>(); break;
+    case 12: launch.template operator()<12>(); break;
+    default:
+      onecat::detail::set_last_error(
+          "onecat_moe_exl3_reconstruct_expert_fp16: unsupported k2=%d", desc->k2);
       return ONECAT_ERR_UNSUPPORTED;
   }
   ONECAT_CUDA_CHECK(cudaGetLastError());

@@ -124,7 +124,7 @@ impl DeepseekV41Rank {
             out_comb_fp32: DeviceMutPtr::from_buf(&self.d_comb_fp32).as_typed_mut_ptr::<f32>(),
             ws_mixes_fp32: DeviceMutPtr::from_buf_offset(
                 &self.d_hc_mixes_ws,
-                self.step_io.max_step_tokens * 4,
+                self.hc_sp_max_rows * 4,
             )
             .as_typed_mut_ptr::<f32>(),
             num_tokens,
@@ -184,7 +184,7 @@ impl DeepseekV41Rank {
             prev_comb_fp32: DevicePtr::from_buf(&self.d_comb_fp32).as_typed_ptr::<f32>(),
             collapse_pre_fp32: collapse_pre.as_typed_ptr::<f32>(),
             collapse_norm_w_fp16: collapse_norm_w.as_ptr(),
-            collapse_out_fp16: self.d_block_out_fp16.as_mut_ptr(),
+            collapse_out_fp16: self.block_out_fp16_mut().as_mut_ptr(),
             collapse_cbuf_fp32: ptr::null_mut(),
             collapse_inv_rms_fp32: ptr::null_mut(),
             next_fn_weight_fp16: ptr::null(),
@@ -195,7 +195,7 @@ impl DeepseekV41Rank {
             out_comb_fp32: ptr::null_mut(),
             ws_mixes_fp32: DeviceMutPtr::from_buf_offset(
                 &self.d_hc_mixes_ws,
-                self.step_io.max_step_tokens * 4,
+                self.hc_sp_max_rows * 4,
             )
             .as_typed_mut_ptr::<f32>(),
             num_tokens,
@@ -312,7 +312,7 @@ impl DeepseekV41Rank {
             && num_tokens * top_k <= 144
             && self.hidden_size == 5120
             && matches!(moe_inter_local, 288 | 576)
-            && router_ws_bytes <= self.d_router_logits.len()
+            && router_ws_bytes <= self.router_logits_cap_bytes()
             && ws_bytes >= FUSED_MOE_W2_PART_OFF + w2_part_bytes;
         let can_defer_w2_sg4 = can_planned_moe
             && allow_defer_w2_sg4
@@ -363,8 +363,7 @@ impl DeepseekV41Rank {
                 x_fp16: self.d_block_in.as_ptr(),
                 w_fp16: moe.gate_weight.as_ptr(),
                 bias_fp32: moe.gate_bias.as_typed_ptr::<f32>(),
-                ws_scores_fp32: DeviceMutPtr::from_buf(&self.d_router_logits)
-                    .as_typed_mut_ptr::<f32>(),
+                ws_scores_fp32: self.router_logits_mut().as_typed_mut_ptr::<f32>(),
                 out_ids: DeviceMutPtr::from_buf(&self.d_expert_ids).as_typed_mut_ptr::<i32>(),
                 out_weights: DeviceMutPtr::from_buf(&self.d_expert_weights)
                     .as_typed_mut_ptr::<f32>(),
@@ -541,8 +540,7 @@ impl DeepseekV41Rank {
                     x_fp16: self.d_block_in.as_ptr(),
                     w_fp16: moe.gate_weight.as_ptr(),
                     bias_fp32: moe.gate_bias.as_typed_ptr::<f32>(),
-                    ws_scores_fp32: DeviceMutPtr::from_buf(&self.d_router_logits)
-                        .as_typed_mut_ptr::<f32>(),
+                    ws_scores_fp32: self.router_logits_mut().as_typed_mut_ptr::<f32>(),
                     out_ids: DeviceMutPtr::from_buf(&self.d_expert_ids).as_typed_mut_ptr::<i32>(),
                     out_weights: DeviceMutPtr::from_buf(&self.d_expert_weights)
                         .as_typed_mut_ptr::<f32>(),
@@ -605,15 +603,14 @@ impl DeepseekV41Rank {
             && num_tokens <= V41_FUSED_ROUTER_MAX_TOKENS
             && is_fast_v41_router
             && (self.hidden_size & 255) == 0
-            && router_ws_bytes <= self.d_router_logits.len()
+            && router_ws_bytes <= self.router_logits_cap_bytes()
         {
             ops_moe::moe_router_gemv_topk_sqrtsoftplus_fp32(
                 &OnecatMoeRouterSqrtSpDesc {
                     x_fp16: self.d_block_in.as_ptr(),
                     w_fp16: moe.gate_weight.as_ptr(),
                     bias_fp32: moe.gate_bias.as_typed_ptr::<f32>(),
-                    ws_scores_fp32: DeviceMutPtr::from_buf(&self.d_router_logits)
-                        .as_typed_mut_ptr::<f32>(),
+                    ws_scores_fp32: self.router_logits_mut().as_typed_mut_ptr::<f32>(),
                     out_ids: DeviceMutPtr::from_buf(&self.d_expert_ids).as_typed_mut_ptr::<i32>(),
                     out_weights: DeviceMutPtr::from_buf(&self.d_expert_weights)
                         .as_typed_mut_ptr::<f32>(),
@@ -632,7 +629,7 @@ impl DeepseekV41Rank {
                 a: self.d_block_in.as_ptr(),
                 b: moe.gate_weight.as_ptr(),
                 bias: ptr::null(),
-                c: self.d_router_logits.as_mut_ptr(),
+                c: self.router_logits_mut().as_mut_ptr(),
                 m: num_tokens,
                 n: num_experts,
                 k: self.hidden_size,
@@ -652,11 +649,9 @@ impl DeepseekV41Rank {
                     let rs = run_start as usize;
                     ops_moe::moe_router_topk_sqrtsoftplus_fp32(
                         &OnecatMoeRouterSqrtSpDesc {
-                            logits_fp32: DevicePtr::from_buf_offset(
-                                &self.d_router_logits,
-                                rs * (num_experts as usize) * 4,
-                            )
-                            .as_typed_ptr::<f32>(),
+                            logits_fp32: self
+                                .router_logits_ptr_at(rs * (num_experts as usize) * 4)
+                                .as_typed_ptr::<f32>(),
                             bias_fp32: if is_img { bias_vl } else { moe.gate_bias }
                                 .as_typed_ptr::<f32>(),
                             out_ids: DeviceMutPtr::from_buf_offset(
@@ -682,8 +677,7 @@ impl DeepseekV41Rank {
             } else if is_fast_v41_router {
                 ops_moe::moe_router_topk_sqrtsoftplus_fp32(
                     &OnecatMoeRouterSqrtSpDesc {
-                        logits_fp32: DevicePtr::from_buf(&self.d_router_logits)
-                            .as_typed_ptr::<f32>(),
+                        logits_fp32: self.router_logits_ptr().as_typed_ptr::<f32>(),
                         bias_fp32: moe.gate_bias.as_typed_ptr::<f32>(),
                         out_ids: DeviceMutPtr::from_buf(&self.d_expert_ids)
                             .as_typed_mut_ptr::<i32>(),
@@ -700,7 +694,7 @@ impl DeepseekV41Rank {
                 )?;
             } else {
                 let router_desc = OnecatMoeRouterDesc {
-                    logits: self.d_router_logits.as_ptr(),
+                    logits: self.router_logits_ptr().as_ptr(),
                     e_score_bias: moe.gate_bias.as_ptr(),
                     out_expert_ids: self.d_expert_ids.as_mut_ptr() as *mut i32,
                     out_expert_weights: self.d_expert_weights.as_mut_ptr() as *mut f32,

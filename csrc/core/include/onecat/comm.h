@@ -71,6 +71,13 @@ OnecatStatus onecat_comm_all_gather(OnecatComm comm, const void* send_buf,
                                     void* recv_buf, size_t send_count,
                                     OnecatDtype dtype, OnecatStream stream);
 
+// ReduceScatter (sum) across ranks: `send_buf` holds `world_size * recv_count`
+// elements of `dtype`; rank `r` receives the sum of slice `r` (`recv_count`
+// elements) into `recv_buf`.
+OnecatStatus onecat_comm_reduce_scatter(OnecatComm comm, const void* send_buf,
+                                        void* recv_buf, size_t recv_count,
+                                        OnecatDtype dtype, OnecatStream stream);
+
 // All-to-All personalized exchange: rank `r` sends slice `p` (`slice_count`
 // elements of `dtype`) from `send_buf` to rank `p` and receives rank `p`'s
 // slice for `r` into slice `p` of `recv_buf`.

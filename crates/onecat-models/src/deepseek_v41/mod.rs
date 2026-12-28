@@ -29,6 +29,7 @@ mod exl3_moe;
 mod exl3_prefill;
 mod exl3_strata;
 mod forward;
+mod hc_sp;
 mod init;
 mod mla;
 mod mla_dcp;
@@ -160,50 +161,52 @@ pub struct DeepseekV41Rank {
     verify_save_c2: bool,
     dspark: Option<DsparkDrafter>,
 
-    // FP32 4-stream mHC state & coefficients
-    d_hidden_fp32: DeviceBuffer, // [max_tokens, 4, H] FP32 (in-place expanded!)
-    d_pre_a: DeviceBuffer,       // [max_tokens, 4] FP32
-    d_pre_b: DeviceBuffer,       // [max_tokens, 4] FP32
-    d_post_fp32: DeviceBuffer,   // [max_tokens, 4] FP32
-    d_comb_fp32: DeviceBuffer,   // [max_tokens, 16] FP32
-    d_hc_mixes_ws: DeviceBuffer, // [max_tokens, 24] FP32
+    // FP32 4-stream mHC state & coefficients (sharded 1/TP when `hc_sp_enabled`)
+    hc_sp_enabled: bool,
+    hc_sp_max_rows: usize,
+    d_hidden_fp32: DeviceBuffer, // [hc_sp_max_rows, 4, H] FP32 (in-place expanded!)
+    d_pre_a: DeviceBuffer,       // [hc_sp_max_rows, 4] FP32
+    d_pre_b: DeviceBuffer,       // [hc_sp_max_rows, 4] FP32
+    d_post_fp32: DeviceBuffer,   // [hc_sp_max_rows, 4] FP32
+    d_comb_fp32: DeviceBuffer,   // [hc_sp_max_rows, 16] FP32
+    d_hc_mixes_ws: DeviceBuffer, // [hc_sp_max_rows, ...] FP32
 
-    // Attention & MoE scratch buffers
-    d_block_in: DeviceBuffer,         // [max_tokens, H] FP16
-    d_block_out_fp16: DeviceBuffer,   // [max_tokens, H] FP16
-    d_block_out_fp32: DeviceBuffer,   // [max_tokens, H] FP32
-    d_q_latent: DeviceBuffer,         // [max_tokens, q_lora_rank] FP16
-    d_q_full: DeviceBuffer,           // [max_tokens, local_q_heads * 512] FP16
-    d_kv_latent: DeviceBuffer,        // [max_tokens, 512] FP16
-    d_comp_latent: DeviceBuffer,      // [max_tokens, 512] FP16
-    d_c2_kv_fp32: DeviceBuffer,       // [max_tokens, 512] FP32
-    d_c2_score_fp32: DeviceBuffer,    // [max_tokens, 512] FP32
-    d_attn_out: DeviceBuffer,         // [max_tokens, local_q_heads * 512] FP16
-    d_o_mid: DeviceBuffer,            // [max_tokens, wo_a_out_dim] FP16
-    d_idx_q: DeviceBuffer,            // [max_tokens, local_idx_heads * 128] FP16
-    d_idx_k: DeviceBuffer,            // [max_tokens, 128] FP16
-    d_idx_q_weights: DeviceBuffer,    // [max_tokens, local_idx_heads] FP32
-    d_idx_q_ag: DeviceBuffer, // [dcp_size, idx_score_chunk_rows, local_idx_heads * 128] FP16
-    d_idx_w_ag: DeviceBuffer, // [dcp_size, idx_score_chunk_rows, local_idx_heads] FP32
-    d_idx_scores: DeviceBuffer, // [idx_score_chunk_rows, idx_score_stride] FP16
-    d_idx_blk_max: DeviceBuffer, // [idx_score_chunk_rows, idx_score_stride / 8] FP16
-    d_idx_owned_lb: DeviceBuffer, // [max_batch, max_blocks_per_seq_cap] INT32
+    // Attention & MoE scratch buffers (many disjoint-phase buffers aliased in d_attn_out/d_q_full/d_block_out_fp32)
+    d_block_in: DeviceBuffer,         // [padded_max_tokens, H] FP16
+    d_block_out_fp32: DeviceBuffer, // [padded_max_tokens, H] FP32 (upper half aliases block_out_fp16)
+    d_q_latent: DeviceBuffer,       // [max_tokens, q_lora_rank] FP16 (or aliased in d_attn_out)
+    d_q_full: DeviceBuffer,         // [max_tokens, local_q_heads * 512] FP16
+    d_kv_latent: DeviceBuffer,      // [max_tokens, 512] FP16
+    d_comp_latent: DeviceBuffer,    // [max_tokens, 512] FP16 (or aliased in d_attn_out)
+    d_c2_kv_fp32: DeviceBuffer,     // [max_tokens, 512] FP32 (or aliased in d_attn_out)
+    d_c2_score_fp32: DeviceBuffer,  // [max_tokens, 512] FP32 (or aliased in d_attn_out)
+    d_attn_out: DeviceBuffer,       // [max_tokens, local_q_heads * 512] FP16
+    d_o_mid: DeviceBuffer,          // [max_tokens, wo_a_out_dim] FP16 (or aliased in d_q_full)
+    d_idx_q: DeviceBuffer,          // [max_tokens, local_idx_heads * 128] FP16
+    d_idx_k: DeviceBuffer,          // [max_tokens, 128] FP16 (or aliased in d_attn_out)
+    d_idx_q_weights: DeviceBuffer,  // [max_tokens, local_idx_heads] FP32
+    d_idx_q_ag: DeviceBuffer,       // [dcp_size, idx_score_chunk_rows, local_idx_heads * 128] FP16
+    d_idx_w_ag: DeviceBuffer,       // [dcp_size, idx_score_chunk_rows, local_idx_heads] FP32
+    d_idx_scores: DeviceBuffer,     // [idx_score_chunk_rows, idx_score_stride] FP16
+    d_idx_blk_max: DeviceBuffer,    // [idx_score_chunk_rows, idx_score_stride / 8] FP16
+    d_idx_owned_lb: DeviceBuffer,   // [max_batch, max_blocks_per_seq_cap] INT32
     d_idx_owned_counts: DeviceBuffer, // [max_batch] INT32
     d_idx_pairs_local: DeviceBuffer, // [idx_score_chunk_rows, 2048] UINT64
-    d_idx_pairs_ag: DeviceBuffer, // [dcp_size, idx_score_chunk_rows, 2048] UINT64
-    d_idx_topk: DeviceBuffer, // [max_tokens, 512] INT32
-    d_cand_blocks: DeviceBuffer, // [max_tokens, 2048] INT32 (Stage 2/3 Layer-20 pruning)
-    d_dcp_q_ag: DeviceBuffer, // [dcp_size, dcp_chunk_rows, local_q_heads * 512] FP16
+    d_idx_pairs_ag: DeviceBuffer,   // [dcp_size, idx_score_chunk_rows, 2048] UINT64
+    d_idx_topk: DeviceBuffer,       // [max_tokens, 512] INT32
+    d_cand_blocks: DeviceBuffer,    // [max_tokens, 2048] INT32 (Stage 2/3 Layer-20 pruning)
+    d_dcp_q_ag: DeviceBuffer,       // [dcp_size, dcp_chunk_rows, local_q_heads * 512] FP16
     d_dcp_o_lse_send: DeviceBuffer, // [dcp_size * dcp_slot_bytes]
     d_dcp_o_lse_recv: DeviceBuffer, // [dcp_size * dcp_size * dcp_slot_bytes]
-    d_router_logits: DeviceBuffer, // [max_tokens, 384] FP32
-    d_expert_ids: DeviceBuffer, // [max_tokens, 6] INT32
+    d_router_logits: DeviceBuffer,  // [max_tokens, 384] FP32
+    d_expert_ids: DeviceBuffer,     // [max_tokens, 6] INT32
     d_expert_weights: DeviceBuffer, // [max_tokens, 6] FP32
-    d_moe_out_fp32: DeviceBuffer, // [max_tokens, H] FP32
+    d_moe_out_fp32: DeviceBuffer,   // [max_tokens, H] FP32
     d_shared_gate_up: DeviceBuffer, // [max_tokens, 2 * shared_inter_local] FP16 (or aliased in d_q_full)
     d_shared_mid: DeviceBuffer, // [max_tokens, shared_inter_local] FP16 (or aliased in d_q_full)
     d_shared_out_fp16: DeviceBuffer, // [max_tokens, H] FP16 (or aliased in d_attn_out)
     shared_mid_alias_off: usize, // byte offset of d_shared_mid inside d_q_full when aliased
+    scratch_aliases: hc_sp::PrefillScratchAliases,
 
     // Engram scratch buffers (allocated only when larger than d_q_full / d_attn_out)
     d_engram_emb: DeviceBuffer, // [max_tokens, 6144] FP16 (or aliased in d_q_full)
@@ -313,6 +316,191 @@ impl DeepseekV41Rank {
             DeviceMutPtr::from_buf(&self.d_shared_mid)
         } else {
             DeviceMutPtr::from_buf_offset(&self.d_q_full, self.shared_mid_alias_off)
+        }
+    }
+
+    #[inline]
+    pub(super) fn block_out_fp16_ptr(&self) -> DevicePtr {
+        DevicePtr::from_buf_offset(
+            &self.d_block_out_fp32,
+            self.scratch_aliases.block_out_fp16_off,
+        )
+    }
+
+    #[inline]
+    pub(super) fn block_out_fp16_mut(&self) -> DeviceMutPtr {
+        DeviceMutPtr::from_buf_offset(
+            &self.d_block_out_fp32,
+            self.scratch_aliases.block_out_fp16_off,
+        )
+    }
+
+    #[inline]
+    pub(super) fn block_out_fp16_ptr_at(&self, off: usize) -> DevicePtr {
+        DevicePtr::from_buf_offset(
+            &self.d_block_out_fp32,
+            self.scratch_aliases.block_out_fp16_off + off,
+        )
+    }
+
+    #[inline]
+    pub(super) fn block_out_fp16_mut_at(&self, off: usize) -> DeviceMutPtr {
+        DeviceMutPtr::from_buf_offset(
+            &self.d_block_out_fp32,
+            self.scratch_aliases.block_out_fp16_off + off,
+        )
+    }
+
+    #[inline]
+    pub(super) fn o_mid_ptr(&self) -> DevicePtr {
+        if !self.d_o_mid.is_empty() {
+            DevicePtr::from_buf(&self.d_o_mid)
+        } else {
+            DevicePtr::from_buf_offset(&self.d_q_full, self.scratch_aliases.o_mid_off)
+        }
+    }
+
+    #[inline]
+    pub(super) fn o_mid_mut(&self) -> DeviceMutPtr {
+        if !self.d_o_mid.is_empty() {
+            DeviceMutPtr::from_buf(&self.d_o_mid)
+        } else {
+            DeviceMutPtr::from_buf_offset(&self.d_q_full, self.scratch_aliases.o_mid_off)
+        }
+    }
+
+    #[inline]
+    pub(super) fn o_mid_mut_at(&self, off: usize) -> DeviceMutPtr {
+        if !self.d_o_mid.is_empty() {
+            DeviceMutPtr::from_buf_offset(&self.d_o_mid, off)
+        } else {
+            DeviceMutPtr::from_buf_offset(&self.d_q_full, self.scratch_aliases.o_mid_off + off)
+        }
+    }
+
+    #[inline]
+    pub(super) fn c2_kv_ptr(&self) -> DevicePtr {
+        if !self.d_c2_kv_fp32.is_empty() {
+            DevicePtr::from_buf(&self.d_c2_kv_fp32)
+        } else {
+            DevicePtr::from_buf_offset(&self.d_attn_out, self.scratch_aliases.c2_kv_off)
+        }
+    }
+
+    #[inline]
+    pub(super) fn c2_kv_mut(&self) -> DeviceMutPtr {
+        if !self.d_c2_kv_fp32.is_empty() {
+            DeviceMutPtr::from_buf(&self.d_c2_kv_fp32)
+        } else {
+            DeviceMutPtr::from_buf_offset(&self.d_attn_out, self.scratch_aliases.c2_kv_off)
+        }
+    }
+
+    #[inline]
+    pub(super) fn c2_score_ptr(&self) -> DevicePtr {
+        if !self.d_c2_score_fp32.is_empty() {
+            DevicePtr::from_buf(&self.d_c2_score_fp32)
+        } else {
+            DevicePtr::from_buf_offset(&self.d_attn_out, self.scratch_aliases.c2_score_off)
+        }
+    }
+
+    #[inline]
+    pub(super) fn c2_score_mut(&self) -> DeviceMutPtr {
+        if !self.d_c2_score_fp32.is_empty() {
+            DeviceMutPtr::from_buf(&self.d_c2_score_fp32)
+        } else {
+            DeviceMutPtr::from_buf_offset(&self.d_attn_out, self.scratch_aliases.c2_score_off)
+        }
+    }
+
+    #[inline]
+    pub(super) fn comp_latent_ptr(&self) -> DevicePtr {
+        if !self.d_comp_latent.is_empty() {
+            DevicePtr::from_buf(&self.d_comp_latent)
+        } else {
+            DevicePtr::from_buf_offset(&self.d_attn_out, self.scratch_aliases.comp_latent_off)
+        }
+    }
+
+    #[inline]
+    pub(super) fn comp_latent_mut(&self) -> DeviceMutPtr {
+        if !self.d_comp_latent.is_empty() {
+            DeviceMutPtr::from_buf(&self.d_comp_latent)
+        } else {
+            DeviceMutPtr::from_buf_offset(&self.d_attn_out, self.scratch_aliases.comp_latent_off)
+        }
+    }
+
+    #[inline]
+    pub(super) fn idx_k_ptr(&self) -> DevicePtr {
+        if !self.d_idx_k.is_empty() {
+            DevicePtr::from_buf(&self.d_idx_k)
+        } else {
+            DevicePtr::from_buf_offset(&self.d_attn_out, self.scratch_aliases.idx_k_off)
+        }
+    }
+
+    #[inline]
+    pub(super) fn idx_k_mut(&self) -> DeviceMutPtr {
+        if !self.d_idx_k.is_empty() {
+            DeviceMutPtr::from_buf(&self.d_idx_k)
+        } else {
+            DeviceMutPtr::from_buf_offset(&self.d_attn_out, self.scratch_aliases.idx_k_off)
+        }
+    }
+
+    #[inline]
+    pub(super) fn q_latent_ptr(&self) -> DevicePtr {
+        if !self.d_q_latent.is_empty() {
+            DevicePtr::from_buf(&self.d_q_latent)
+        } else {
+            DevicePtr::from_buf_offset(&self.d_attn_out, self.scratch_aliases.q_latent_off)
+        }
+    }
+
+    #[inline]
+    pub(super) fn q_latent_mut(&self) -> DeviceMutPtr {
+        if !self.d_q_latent.is_empty() {
+            DeviceMutPtr::from_buf(&self.d_q_latent)
+        } else {
+            DeviceMutPtr::from_buf_offset(&self.d_attn_out, self.scratch_aliases.q_latent_off)
+        }
+    }
+
+    #[inline]
+    pub(super) fn router_logits_ptr(&self) -> DevicePtr {
+        if !self.d_router_logits.is_empty() {
+            DevicePtr::from_buf(&self.d_router_logits)
+        } else {
+            DevicePtr::from_buf_offset(&self.d_q_full, self.scratch_aliases.router_logits_off)
+        }
+    }
+
+    #[inline]
+    pub(super) fn router_logits_ptr_at(&self, off: usize) -> DevicePtr {
+        if !self.d_router_logits.is_empty() {
+            DevicePtr::from_buf_offset(&self.d_router_logits, off)
+        } else {
+            DevicePtr::from_buf_offset(&self.d_q_full, self.scratch_aliases.router_logits_off + off)
+        }
+    }
+
+    #[inline]
+    pub(super) fn router_logits_mut(&self) -> DeviceMutPtr {
+        if !self.d_router_logits.is_empty() {
+            DeviceMutPtr::from_buf(&self.d_router_logits)
+        } else {
+            DeviceMutPtr::from_buf_offset(&self.d_q_full, self.scratch_aliases.router_logits_off)
+        }
+    }
+
+    #[inline]
+    pub(super) fn router_logits_cap_bytes(&self) -> usize {
+        if !self.d_router_logits.is_empty() {
+            self.d_router_logits.len()
+        } else {
+            self.scratch_aliases.router_logits_bytes
         }
     }
 }

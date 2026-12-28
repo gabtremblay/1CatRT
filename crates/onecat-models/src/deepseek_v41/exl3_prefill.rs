@@ -9,7 +9,7 @@ use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe_exl3::{
     self as ops_exl3, Exl3PrefillEpilogueArgs, make_prefill_gather_desc, make_prefill_scatter_desc,
-    make_reconstruct_desc,
+    make_reconstruct_expert_desc,
 };
 use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatGemmFp16Desc, OnecatStream, Session};
 
@@ -44,17 +44,21 @@ impl DeepseekV41Rank {
         let h = self.hidden_size as usize;
         let ne = self.num_experts as usize;
         let n_routes_total = n * k;
+        let cpu_has_bf16 = ops_exl3::cpu_has_avx512_bf16();
+        let allow_cpu = cpu_has_bf16 && n <= bank.prefill_cpu_max_n;
 
-        // Overlap `h_x_fp16` D2H on `h2d_stream` behind `ev_prefill_start` while `stream` syncs
-        // only tiny `h_topk_ids/weights` and launches GPU hot experts immediately!
+        // Overlap `h_x_fp16` D2H on `h2d_stream` behind `ev_prefill_start` (only when CPU offload
+        // is enabled for this chunk size) while `stream` syncs tiny `h_topk_ids/weights`.
         ops_mem::event_record(&bank.ev_prefill_start, stream)?;
         ops_mem::stream_wait_event(bank.h2d_stream.raw(), &bank.ev_prefill_start)?;
-        ops_mem::memcpy_d2h_slice_async(
-            &mut bank.h_x_fp16.as_mut_slice()[..n * h],
-            x_in_ptr,
-            bank.h2d_stream.raw(),
-        )?;
-        ops_mem::event_record(&bank.ev_x_d2h, bank.h2d_stream.raw())?;
+        if allow_cpu {
+            ops_mem::memcpy_d2h_slice_async(
+                &mut bank.h_x_fp16.as_mut_slice()[..n * h],
+                x_in_ptr,
+                bank.h2d_stream.raw(),
+            )?;
+            ops_mem::event_record(&bank.ev_x_d2h, bank.h2d_stream.raw())?;
+        }
         ops_mem::memcpy_d2h_slice_async(
             &mut bank.h_topk_ids.as_mut_slice()[..n_routes_total],
             DevicePtr::from_buf(&self.d_expert_ids),
@@ -104,7 +108,6 @@ impl DeepseekV41Rank {
             }
         }
 
-        let cpu_has_bf16 = ops_exl3::cpu_has_avx512_bf16();
         let mut gpu_hot_small: Vec<(i32, usize, usize)> = Vec::new();
         let mut gpu_hot_large: Vec<(i32, usize, usize)> = Vec::new();
         let mut cold_all: Vec<(usize, usize, usize)> = Vec::new();
@@ -151,8 +154,9 @@ impl DeepseekV41Rank {
         let mut cold_cidxs = Vec::new();
         let mut cold_ws = Vec::new();
         let mut cpu_experts_assigned = 0usize;
+        let cpu_max_m = bank.prefill_cpu_max_m;
         for (cidx, off, len) in cold_all {
-            if cpu_has_bf16 && cpu_experts_assigned < cpu_cap && len > 0 && len <= 64 {
+            if allow_cpu && cpu_experts_assigned < cpu_cap && len > 0 && len <= cpu_max_m {
                 cpu_experts_assigned += 1;
                 for (&t, &w) in flat_toks[off..off + len]
                     .iter()
@@ -567,16 +571,14 @@ impl DeepseekV41Rank {
         let sp = layout.num_suh_projs as i32;
         let kb_w13 = h / 16;
         let nb_w13 = inter / 16;
-        let half_w13_bytes = layout.b0 / 2;
-
-        let w1_tr = DevicePtr::from_buf_offset(&gpu_bank.w13_trellis, s * layout.b0);
-        let w3_tr =
-            DevicePtr::from_buf_offset(&gpu_bank.w13_trellis, s * layout.b0 + half_w13_bytes);
-        let w2_tr = DevicePtr::from_buf_offset(&gpu_bank.w2_trellis, s * layout.b1);
-        let w13_suh = DevicePtr::from_buf_offset(&gpu_bank.w13_suh, s * layout.b2);
-        let w13_svh = DevicePtr::from_buf_offset(&gpu_bank.w13_svh, s * layout.b3);
-        let w2_suh = DevicePtr::from_buf_offset(&gpu_bank.w2_suh, s * layout.b4);
-        let w2_svh = DevicePtr::from_buf_offset(&gpu_bank.w2_svh, s * layout.b5);
+        let sp_ptrs = gpu_bank.slot_ptrs(s);
+        let w1_tr = sp_ptrs.w1_tr;
+        let w3_tr = sp_ptrs.w3_tr;
+        let w2_tr = sp_ptrs.w2_tr;
+        let w13_suh = sp_ptrs.w13_suh;
+        let w13_svh = sp_ptrs.w13_svh;
+        let w2_suh = sp_ptrs.w2_suh;
+        let w2_svh = sp_ptrs.w2_svh;
 
         let w1_fp16 = DeviceMutPtr::from_buf(&bank.d_prefill_w_fp16);
         let w3_off = (inter as usize) * (h as usize) * 2;
@@ -584,16 +586,14 @@ impl DeepseekV41Rank {
         let w3_fp16 = DeviceMutPtr::from_buf_offset(&bank.d_prefill_w_fp16, w3_off);
         let w2_fp16 = DeviceMutPtr::from_buf_offset(&bank.d_prefill_w_fp16, w2_off);
 
-        ops_exl3::reconstruct_fp16(
-            &make_reconstruct_desc(w1_fp16, w1_tr, kb_w13, nb_w13, nb_w13, 0, k2),
-            stream,
-        )?;
-        ops_exl3::reconstruct_fp16(
-            &make_reconstruct_desc(w3_fp16, w3_tr, kb_w13, nb_w13, nb_w13, 0, k2),
-            stream,
-        )?;
-        ops_exl3::reconstruct_fp16(
-            &make_reconstruct_desc(w2_fp16, w2_tr, nb_w13, kb_w13, kb_w13, 0, k2),
+        ops_exl3::reconstruct_expert_fp16(
+            &make_reconstruct_expert_desc(
+                [w1_fp16, w3_fp16, w2_fp16],
+                [w1_tr, w3_tr, w2_tr],
+                kb_w13,
+                nb_w13,
+                k2,
+            ),
             stream,
         )?;
 

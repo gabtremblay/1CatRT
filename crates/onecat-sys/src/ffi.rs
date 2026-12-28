@@ -6506,6 +6506,14 @@ crate::onecat_ffi_dispatch! {
         dtype: OnecatDtype,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_reduce_scatter(
+        comm: OnecatComm,
+        send_buf: *const c_void,
+        recv_buf: *mut c_void,
+        recv_count: usize,
+        dtype: OnecatDtype,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_all_to_all(
         comm: OnecatComm,
         send_buf: *const c_void,
@@ -9719,6 +9727,36 @@ impl Default for OnecatMoeExl3ReconstructDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeExl3ReconstructExpertDesc {
+    pub w1_out_fp16: *mut c_void,
+    pub w3_out_fp16: *mut c_void,
+    pub w2_out_fp16: *mut c_void,
+    pub w1_trellis: *const u16,
+    pub w3_trellis: *const u16,
+    pub w2_trellis: *const u16,
+    pub kb_w13: i32,
+    pub nb_w13: i32,
+    pub k2: i32,
+}
+
+impl Default for OnecatMoeExl3ReconstructExpertDesc {
+    fn default() -> Self {
+        Self {
+            w1_out_fp16: std::ptr::null_mut(),
+            w3_out_fp16: std::ptr::null_mut(),
+            w2_out_fp16: std::ptr::null_mut(),
+            w1_trellis: std::ptr::null(),
+            w3_trellis: std::ptr::null(),
+            w2_trellis: std::ptr::null(),
+            kb_w13: 0,
+            nb_w13: 0,
+            k2: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatMoeExl3PrefillGatherDesc {
     pub x_rot_fp16: *mut c_void,
     pub x_full_fp16: *const c_void,
@@ -10120,6 +10158,10 @@ crate::onecat_ffi_dispatch! {
     ) -> OnecatStatus;
     pub fn onecat_moe_exl3_reconstruct_fp16(
         desc: *const OnecatMoeExl3ReconstructDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_reconstruct_expert_fp16(
+        desc: *const OnecatMoeExl3ReconstructExpertDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_moe_exl3_prefill_gather_had128(

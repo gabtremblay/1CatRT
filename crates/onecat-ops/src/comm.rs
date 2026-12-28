@@ -233,6 +233,28 @@ pub fn all_gather(
 }
 
 #[inline]
+pub fn reduce_scatter(
+    comm: &Comm,
+    send_buf: DevicePtr,
+    recv_buf: DeviceMutPtr,
+    recv_count: usize,
+    dtype: OnecatDtype,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_reduce_scatter(
+            comm.raw(),
+            send_buf.as_ptr(),
+            recv_buf.as_mut_ptr(),
+            recv_count,
+            dtype,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[inline]
 pub fn all_to_all(
     comm: &Comm,
     send_buf: DevicePtr,

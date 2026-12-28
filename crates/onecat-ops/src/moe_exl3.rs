@@ -9,8 +9,8 @@ use onecat_sys::ffi::{
     OnecatMoeExl3CpuPoolConfigDesc, OnecatMoeExl3DecodeGroupedDesc, OnecatMoeExl3Doorbell,
     OnecatMoeExl3DoorbellBeginDesc, OnecatMoeExl3DoorbellExecDesc, OnecatMoeExl3Had128Desc,
     OnecatMoeExl3PrefillEpilogueDesc, OnecatMoeExl3PrefillGatherDesc,
-    OnecatMoeExl3PrefillScatterDesc, OnecatMoeExl3ReconstructDesc, OnecatMoeExl3SlabTransferDesc,
-    OnecatStream,
+    OnecatMoeExl3PrefillScatterDesc, OnecatMoeExl3ReconstructDesc,
+    OnecatMoeExl3ReconstructExpertDesc, OnecatMoeExl3SlabTransferDesc, OnecatStream,
 };
 use onecat_sys::{Session, check, ffi};
 
@@ -220,6 +220,16 @@ pub fn had128_scale(desc: &OnecatMoeExl3Had128Desc, stream: OnecatStream) -> Res
 #[inline]
 pub fn reconstruct_fp16(desc: &OnecatMoeExl3ReconstructDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_moe_exl3_reconstruct_fp16(desc, stream) })?;
+    Ok(())
+}
+
+/// Fused 1-launch EXL3 `mul1` reconstruction of `(w1, w3, w2)` for one routed expert.
+#[inline]
+pub fn reconstruct_expert_fp16(
+    desc: &OnecatMoeExl3ReconstructExpertDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_moe_exl3_reconstruct_expert_fp16(desc, stream) })?;
     Ok(())
 }
 
@@ -673,6 +683,29 @@ pub fn make_reconstruct_desc(
         nb_out,
         nb_full,
         nb_offset,
+        k2,
+    }
+}
+
+/// Helper to build `OnecatMoeExl3ReconstructExpertDesc` from typed device pointers.
+/// `outs` and `trellises` are ordered `[w1, w3, w2]`.
+#[inline]
+pub fn make_reconstruct_expert_desc(
+    outs: [DeviceMutPtr; 3],
+    trellises: [DevicePtr; 3],
+    kb_w13: i32,
+    nb_w13: i32,
+    k2: i32,
+) -> OnecatMoeExl3ReconstructExpertDesc {
+    OnecatMoeExl3ReconstructExpertDesc {
+        w1_out_fp16: outs[0].as_mut_ptr(),
+        w3_out_fp16: outs[1].as_mut_ptr(),
+        w2_out_fp16: outs[2].as_mut_ptr(),
+        w1_trellis: trellises[0].as_ptr().cast(),
+        w3_trellis: trellises[1].as_ptr().cast(),
+        w2_trellis: trellises[2].as_ptr().cast(),
+        kb_w13,
+        nb_w13,
         k2,
     }
 }

@@ -129,7 +129,7 @@ impl DeepseekV41Rank {
                     hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),
                     pre_fp32: DevicePtr::from_buf(&self.d_pre_a).as_typed_ptr::<f32>(),
                     norm_w_fp16: self.final_norm.as_ptr(),
-                    out_fp16: self.d_block_out_fp16.as_mut_ptr(),
+                    out_fp16: self.block_out_fp16_mut().as_mut_ptr(),
                     num_tokens,
                     hidden_size: self.hidden_size,
                     eps: DSV41_RMS_EPS,
@@ -140,8 +140,9 @@ impl DeepseekV41Rank {
         }
 
         if self.lm_head.is_sharded() || self.rank == 0 {
-            let (lm_input, logit_rows) = self.lm_head.select_lm_input(
-                &self.d_block_out_fp16,
+            let (lm_input, logit_rows) = self.lm_head.select_lm_input_at(
+                &self.d_block_out_fp32,
+                self.scratch_aliases.block_out_fp16_off,
                 num_tokens,
                 num_tokens,
                 logit_token_indices,
@@ -191,7 +192,7 @@ impl DeepseekV41Rank {
         {
             self.lm_head.project_logits_only(
                 sess,
-                DevicePtr::from_buf(&self.d_block_out_fp16),
+                self.block_out_fp16_ptr(),
                 num_tokens,
                 DeviceMutPtr::from_buf(&self.d_workspace),
                 self.d_workspace.len(),
@@ -237,6 +238,7 @@ impl DeepseekV41Rank {
         &mut self,
         num_tokens: usize,
         tail_rows: usize,
+        shift_hidden: bool,
         stream: OnecatStream,
     ) -> Result<()> {
         let tail_start = num_tokens - tail_rows;
@@ -254,11 +256,13 @@ impl DeepseekV41Rank {
             }
             Ok(())
         };
-        shift_buf(
-            &self.d_hidden_fp32,
-            (self.hc_count as usize) * (self.hidden_size as usize) * 4,
-        )?;
-        shift_buf(&self.d_pre_a, 4 * 4)?;
+        if shift_hidden {
+            shift_buf(
+                &self.d_hidden_fp32,
+                (self.hc_count as usize) * (self.hidden_size as usize) * 4,
+            )?;
+            shift_buf(&self.d_pre_a, 4 * 4)?;
+        }
         shift_buf(&self.d_idx_topk, (self.idx_topk as usize) * 4)?;
         shift_buf(&self.d_cand_blocks, (DSV41_CAND_TOPK_BLOCKS as usize) * 4)?;
         shift_buf(&self.step_io.d_positions, 4)?;
@@ -347,6 +351,15 @@ impl DeepseekV41Rank {
         };
         let mut shifted_logit_indices: Option<Vec<i32>> = None;
         let mut yoco_skipped_post_kv = false;
+        let mut use_hc_sp = self.hc_sp_enabled
+            && single_stage
+            && !self.verify_save_c2
+            && do_ingress
+            && do_egress
+            && start_li == 0
+            && end_clamped == num_layers
+            && num_tokens > (self.hc_sp_max_rows as i32)
+            && comm.is_some();
 
         // 1. Stage ingress: Stage 0 embeds into FP32 4-stream mHC + pre=[1,0,0,0];
         //    Stages > 0 unpack upstream PP transfer + ingest mirrored KV/index rows.
@@ -389,14 +402,18 @@ impl DeepseekV41Rank {
                         stream,
                     )?;
                 }
-                ops_mhc::hc_init_fp32(
-                    DevicePtr::from_buf(&self.d_block_in),
-                    DeviceMutPtr::from_buf(&self.d_hidden_fp32),
-                    DeviceMutPtr::from_buf(&self.d_pre_a),
-                    num_tokens,
-                    self.hidden_size,
-                    stream,
-                )?;
+                if use_hc_sp {
+                    self.hc_sp_init_hidden(num_tokens, stream)?;
+                } else {
+                    ops_mhc::hc_init_fp32(
+                        DevicePtr::from_buf(&self.d_block_in),
+                        DeviceMutPtr::from_buf(&self.d_hidden_fp32),
+                        DeviceMutPtr::from_buf(&self.d_pre_a),
+                        num_tokens,
+                        self.hidden_size,
+                        stream,
+                    )?;
+                }
             } else {
                 self.unpack_pp_ingress(
                     comm,
@@ -428,7 +445,11 @@ impl DeepseekV41Rank {
             // ---- Optional Engram Residual Gate (layers 1 & 14, BEFORE mHC) ----
             if let Some(engram) = &layer.engram {
                 debug_assert!(!attn_mhc_precomputed);
-                self.run_engram(sess, comm, engram, cur_num_tokens, stream)?;
+                let engram_sp = use_hc_sp.then(|| {
+                    super::hc_sp::hc_sp_rank_span(cur_num_tokens as usize, self.tp_size, self.rank)
+                        .0
+                });
+                self.run_engram(sess, comm, engram, cur_num_tokens, engram_sp, stream)?;
             }
 
             // ---- Optional DSpark5 Target Aux Feature Capture (BEFORE layers 37, 38, 39) ----
@@ -436,47 +457,61 @@ impl DeepseekV41Rank {
                 && let Some(dspark) = &self.dspark
                 && dspark.aux_capture_count > 0
             {
-                let src_idx = if dspark.aux_capture_direct {
-                    DevicePtr::null()
+                if use_hc_sp && let Some(c) = comm {
+                    self.hc_sp_capture_dspark_aux(
+                        c,
+                        (layer_global_id - 37) as i32,
+                        cur_num_tokens,
+                        stream,
+                    )?;
                 } else {
-                    DevicePtr::from_buf(&dspark.d_aux_src_idx)
-                };
-                ops_spec::tensor_aux_capture_fp16(
-                    DevicePtr::from_buf(&self.d_hidden_fp32),
-                    src_idx,
-                    DeviceMutPtr::from_buf(&dspark.d_aux_cat),
-                    dspark.aux_capture_count,
-                    (layer_global_id - 37) as i32,
-                    self.hidden_size,
-                    stream,
-                )?;
+                    let src_idx = if dspark.aux_capture_direct {
+                        DevicePtr::null()
+                    } else {
+                        DevicePtr::from_buf(&dspark.d_aux_src_idx)
+                    };
+                    ops_spec::tensor_aux_capture_fp16(
+                        DevicePtr::from_buf(&self.d_hidden_fp32),
+                        src_idx,
+                        DeviceMutPtr::from_buf(&dspark.d_aux_cat),
+                        dspark.aux_capture_count,
+                        (layer_global_id - 37) as i32,
+                        self.hidden_size,
+                        stream,
+                    )?;
+                }
             }
 
             // ---- Pre-Attention Delayed mHC: mixes -> (d_pre_b, d_post, d_comb), collapse(d_pre_a) ----
             if !attn_mhc_precomputed {
-                self.run_mhc_mixes(
-                    &layer.hc_attn,
-                    DeviceMutPtr::from_buf(&self.d_pre_b),
-                    cur_num_tokens,
-                    stream,
-                )?;
-                ops_mhc::hc_collapse_norm_fp16(
-                    &OnecatHcCollapseExpandDesc {
-                        hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),
-                        pre_fp32: DevicePtr::from_buf(&self.d_pre_a).as_typed_ptr::<f32>(),
-                        norm_w_fp16: layer.attn_norm.as_ptr(),
-                        out_fp16: self.d_block_in.as_mut_ptr(),
-                        num_tokens: cur_num_tokens,
-                        hidden_size: self.hidden_size,
-                        eps: DSV41_RMS_EPS,
-                        ..Default::default()
-                    },
-                    stream,
-                )?;
+                if use_hc_sp && let Some(c) = comm {
+                    self.hc_sp_pre_attn_collapse_ag(c, layer, cur_num_tokens, stream)?;
+                } else {
+                    self.run_mhc_mixes(
+                        &layer.hc_attn,
+                        DeviceMutPtr::from_buf(&self.d_pre_b),
+                        cur_num_tokens,
+                        stream,
+                    )?;
+                    ops_mhc::hc_collapse_norm_fp16(
+                        &OnecatHcCollapseExpandDesc {
+                            hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32)
+                                .as_typed_ptr::<f32>(),
+                            pre_fp32: DevicePtr::from_buf(&self.d_pre_a).as_typed_ptr::<f32>(),
+                            norm_w_fp16: layer.attn_norm.as_ptr(),
+                            out_fp16: self.d_block_in.as_mut_ptr(),
+                            num_tokens: cur_num_tokens,
+                            hidden_size: self.hidden_size,
+                            eps: DSV41_RMS_EPS,
+                            ..Default::default()
+                        },
+                        stream,
+                    )?;
+                }
             }
 
             // ---- MLA Attention (Q/KV + Compressor + Indexer + Window Ring/DCP INT8 Attn + wo_a/wo_b) ----
-            let fuse_ll_ar_mhc = self.can_fuse_ll_ar_mhc(comm, cur_num_tokens);
+            let fuse_ll_ar_mhc = !use_hc_sp && self.can_fuse_ll_ar_mhc(comm, cur_num_tokens);
             let fused_ar_comm = fuse_ll_ar_mhc.then_some(comm).flatten();
             self.run_layer_attention(
                 sess,
@@ -489,7 +524,7 @@ impl DeepseekV41Rank {
                 max_blocks_per_seq,
                 softmax_scale,
                 cur_hidden_elems,
-                fuse_ll_ar_mhc,
+                fuse_ll_ar_mhc || use_hc_sp,
                 &mut precompact_valid_ratio,
                 &mut mode_a_compacted,
                 stream,
@@ -505,19 +540,23 @@ impl DeepseekV41Rank {
                 break;
             }
 
-            // ---- Fused Post-Attention 1-RTT LL AR + FP32 mHC Transition ----
-            self.run_mhc_transition(
-                fused_ar_comm,
-                DevicePtr::from_buf(&self.d_block_out_fp16),
-                DevicePtr::from_buf(&self.d_pre_b),
-                layer.ffn_norm,
-                &layer.hc_ffn,
-                DeviceMutPtr::from_buf(&self.d_pre_a),
-                cur_num_tokens,
-                false,
-                super::moe::MoeDeferMode::None,
-                stream,
-            )?;
+            // ---- Fused Post-Attention 1-RTT LL AR / HC-SP RS + FP32 mHC Transition ----
+            if use_hc_sp && let Some(c) = comm {
+                self.hc_sp_post_attn_rs_transition_ag(c, layer, cur_num_tokens, stream)?;
+            } else {
+                self.run_mhc_transition(
+                    fused_ar_comm,
+                    self.block_out_fp16_ptr(),
+                    DevicePtr::from_buf(&self.d_pre_b),
+                    layer.ffn_norm,
+                    &layer.hc_ffn,
+                    DeviceMutPtr::from_buf(&self.d_pre_a),
+                    cur_num_tokens,
+                    false,
+                    super::moe::MoeDeferMode::None,
+                    stream,
+                )?;
+            }
 
             // ---- 384-choose-6 Volta QPN MXFP4 MoE + Async-Overlapped FP8 Shared Expert ----
             let compact_after_this =
@@ -541,13 +580,26 @@ impl DeepseekV41Rank {
                 cur_hidden_elems,
                 li + 1 == end_clamped && self.is_last_stage(),
                 eff_logit_indices,
-                fuse_moe_ar,
+                fuse_moe_ar || use_hc_sp,
                 allow_defer_w2_sg4,
                 stream,
             )?;
 
-            // ---- Post-FFN 1-RTT LL AR + FP32 mHC Transition (fused with next layer's Attn mHC + collapse!) ----
-            if can_fuse_next_attn {
+            // ---- Post-FFN 1-RTT LL AR / HC-SP RS + FP32 mHC Transition ----
+            if use_hc_sp && let Some(c) = comm {
+                if can_fuse_next_attn {
+                    self.hc_sp_post_ffn_rs_transition_ag(
+                        c,
+                        &self.layers[li + 1],
+                        cur_num_tokens,
+                        stream,
+                    )?;
+                    attn_mhc_precomputed = true;
+                } else {
+                    self.hc_sp_post_ffn_rs_expand_only(c, cur_num_tokens, stream)?;
+                    attn_mhc_precomputed = false;
+                }
+            } else if can_fuse_next_attn {
                 let next_layer = &self.layers[li + 1];
                 self.run_mhc_transition(
                     fuse_moe_ar.then_some(comm).flatten(),
@@ -605,7 +657,12 @@ impl DeepseekV41Rank {
             if compact_after_this && let Some(tail_rows) = yoco_l20_tail {
                 let prev_tokens = cur_num_tokens as usize;
                 let tail_start = (prev_tokens - tail_rows) as i32;
-                self.compact_yoco_tail_after_l20(prev_tokens, tail_rows, stream)?;
+                if use_hc_sp && let Some(c) = comm {
+                    use_hc_sp = self.hc_sp_compact_yoco_tail(c, prev_tokens, tail_rows, stream)?;
+                    self.compact_yoco_tail_after_l20(prev_tokens, tail_rows, false, stream)?;
+                } else {
+                    self.compact_yoco_tail_after_l20(prev_tokens, tail_rows, true, stream)?;
+                }
                 if let Some(indices) = logit_token_indices {
                     shifted_logit_indices =
                         Some(indices.iter().map(|&idx| idx - tail_start).collect());
@@ -637,6 +694,14 @@ impl DeepseekV41Rank {
 
         // 3. Last PP stage: exact delayed collapse_hc(hidden, pre, norm.weight) -> lm_head.
         let eff_logit_indices = shifted_logit_indices.as_deref().or(logit_token_indices);
+        if use_hc_sp
+            && !final_collapsed
+            && eff_logit_indices != Some(&[])
+            && let Some(c) = comm
+        {
+            self.hc_sp_final_collapse_ag(c, cur_num_tokens, stream)?;
+            final_collapsed = true;
+        }
         let lm_ptr = self.run_final_stage_lm_head(
             sess,
             cur_num_tokens,

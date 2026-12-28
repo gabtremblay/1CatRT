@@ -28,14 +28,12 @@ use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
 use super::exl3_bank::{EXL3_DOORBELL_TIMEOUT_MS, EXL3_DUAL_LANE_MAX_TOKENS, EXL3_H2D_RING_SLOTS};
-use super::exl3_strata::{build_decode_tiles, yoco_tail_start};
+use super::exl3_strata::{ColdGroupSpan, build_decode_tiles_into, yoco_tail_start};
 use super::moe::MoeDeferMode;
 use super::types::{
     DSV41_ROUTED_SCALING_FACTOR, DSV41_SWIGLU_LIMIT, MoeWeights, is_qpn8_direct,
     linear_forward_fast,
 };
-
-type ColdExpertRoutes = (usize, usize, Vec<(i32, f32)>);
 
 impl DeepseekV41Rank {
     /// Prepares the EXL3 bank before a step or graph replay: disarms doorbell, drains Strata
@@ -284,15 +282,14 @@ impl DeepseekV41Rank {
             && num_tokens <= 64
             && is_fast_v41_router
             && (self.hidden_size & 255) == 0
-            && router_ws_bytes <= self.d_router_logits.len()
+            && router_ws_bytes <= self.router_logits_cap_bytes()
         {
             return ops_moe::moe_router_gemv_topk_sqrtsoftplus_fp32(
                 &OnecatMoeRouterSqrtSpDesc {
                     x_fp16: x_in_ptr.as_ptr(),
                     w_fp16: moe.gate_weight.as_ptr(),
                     bias_fp32: moe.gate_bias.as_typed_ptr::<f32>(),
-                    ws_scores_fp32: DeviceMutPtr::from_buf(&self.d_router_logits)
-                        .as_typed_mut_ptr::<f32>(),
+                    ws_scores_fp32: self.router_logits_mut().as_typed_mut_ptr::<f32>(),
                     out_ids: DeviceMutPtr::from_buf(&self.d_expert_ids).as_typed_mut_ptr::<i32>(),
                     out_weights: DeviceMutPtr::from_buf(&self.d_expert_weights)
                         .as_typed_mut_ptr::<f32>(),
@@ -314,7 +311,7 @@ impl DeepseekV41Rank {
                 a: x_in_ptr.as_ptr(),
                 b: moe.gate_weight.as_ptr(),
                 bias: ptr::null(),
-                c: self.d_router_logits.as_mut_ptr(),
+                c: self.router_logits_mut().as_mut_ptr(),
                 m: num_tokens,
                 n: self.num_experts,
                 k: self.hidden_size,
@@ -341,11 +338,9 @@ impl DeepseekV41Rank {
                 if is_fast_v41_router {
                     ops_moe::moe_router_topk_sqrtsoftplus_fp32(
                         &OnecatMoeRouterSqrtSpDesc {
-                            logits_fp32: DevicePtr::from_buf_offset(
-                                &self.d_router_logits,
-                                rs * ne * 4,
-                            )
-                            .as_typed_ptr::<f32>(),
+                            logits_fp32: self
+                                .router_logits_ptr_at(rs * ne * 4)
+                                .as_typed_ptr::<f32>(),
                             bias_fp32: bias.as_typed_ptr::<f32>(),
                             out_ids: DeviceMutPtr::from_buf_offset(&self.d_expert_ids, rs * tk * 4)
                                 .as_typed_mut_ptr::<i32>(),
@@ -366,8 +361,7 @@ impl DeepseekV41Rank {
                 } else {
                     ops_moe::moe_router_topk(
                         &OnecatMoeRouterDesc {
-                            logits: DevicePtr::from_buf_offset(&self.d_router_logits, rs * ne * 4)
-                                .as_ptr(),
+                            logits: self.router_logits_ptr_at(rs * ne * 4).as_ptr(),
                             e_score_bias: bias.as_ptr(),
                             out_expert_ids: DeviceMutPtr::from_buf_offset(
                                 &self.d_expert_ids,
@@ -396,7 +390,7 @@ impl DeepseekV41Rank {
         if is_fast_v41_router {
             ops_moe::moe_router_topk_sqrtsoftplus_fp32(
                 &OnecatMoeRouterSqrtSpDesc {
-                    logits_fp32: DevicePtr::from_buf(&self.d_router_logits).as_typed_ptr::<f32>(),
+                    logits_fp32: self.router_logits_ptr().as_typed_ptr::<f32>(),
                     bias_fp32: moe.gate_bias.as_typed_ptr::<f32>(),
                     out_ids: DeviceMutPtr::from_buf(&self.d_expert_ids).as_typed_mut_ptr::<i32>(),
                     out_weights: DeviceMutPtr::from_buf(&self.d_expert_weights)
@@ -413,7 +407,7 @@ impl DeepseekV41Rank {
         } else {
             ops_moe::moe_router_topk(
                 &OnecatMoeRouterDesc {
-                    logits: self.d_router_logits.as_ptr(),
+                    logits: self.router_logits_ptr().as_ptr(),
                     e_score_bias: moe.gate_bias.as_ptr(),
                     out_expert_ids: self.d_expert_ids.as_mut_ptr().cast(),
                     out_expert_weights: self.d_expert_weights.as_mut_ptr().cast(),
@@ -457,7 +451,7 @@ impl DeepseekV41Rank {
             x_fp16: x_in_ptr,
             topk_ids: DevicePtr::from_buf(&self.d_expert_ids),
             topk_weights: DevicePtr::from_buf(&self.d_expert_weights),
-            slot_map: DevicePtr::from_buf(&layer.d_slot_map),
+            slot_map: bank.slot_map_ptr(local_layer),
             dead_mask: None,
             n_pad: num_tokens,
             layer_id: lid,
@@ -521,180 +515,180 @@ impl DeepseekV41Rank {
         )?;
         ops_mem::stream_sync(stream)?;
 
-        let mut hot_slots = Vec::with_capacity(n_routes_total);
-        let mut hot_toks = Vec::with_capacity(n_routes_total);
-        let mut hot_ws = Vec::with_capacity(n_routes_total);
-        let mut cold_groups: Vec<ColdExpertRoutes> = Vec::with_capacity(n_routes_total.min(32));
-        let tick = {
-            bank.lru_tick = bank.lru_tick.wrapping_add(1);
-            bank.lru_tick
-        };
-
-        {
-            let ids = &bank.h_topk_ids.as_slice()[..n_routes_total];
-            let ws = &bank.h_topk_weights.as_slice()[..n_routes_total];
-            let layer = &mut bank.layers[local_layer];
-            for t in 0..n {
-                for j in 0..k {
-                    let idx = t * k + j;
-                    let eid = ids[idx];
-                    if eid < 0 || (eid as usize) >= layer.slot_map_host.len() {
-                        continue;
-                    }
-                    let eid_u = eid as usize;
-                    let s = layer.slot_map_host[eid_u];
-                    if s >= 0 {
-                        let su = s as usize;
-                        if su >= layer.n_hot && su - layer.n_hot < layer.n_lru {
-                            layer.lru_last_tick[su - layer.n_hot] = tick;
+        let mut dl = std::mem::take(&mut bank.dl_scratch);
+        dl.clear_for_step();
+        let res = (|| -> Result<()> {
+            let tick = {
+                bank.lru_tick = bank.lru_tick.wrapping_add(1);
+                bank.lru_tick
+            };
+            {
+                let ids = &bank.h_topk_ids.as_slice()[..n_routes_total];
+                let ws = &bank.h_topk_weights.as_slice()[..n_routes_total];
+                let layer = &mut bank.layers[local_layer];
+                for t in 0..n {
+                    for j in 0..k {
+                        let idx = t * k + j;
+                        let eid = ids[idx];
+                        if eid < 0 || (eid as usize) >= layer.slot_map_host.len() {
+                            continue;
                         }
-                        hot_slots.push(s);
-                        hot_toks.push(t as i64);
-                        hot_ws.push(ws[idx]);
-                    } else {
-                        let cidx = (-(s + 1)) as usize;
-                        if let Some(grp) = cold_groups.iter_mut().find(|g| g.0 == eid_u) {
-                            grp.2.push((t as i32, ws[idx]));
+                        let eid_u = eid as usize;
+                        let s = layer.slot_map_host[eid_u];
+                        if s >= 0 {
+                            let su = s as usize;
+                            if su >= layer.n_hot && su - layer.n_hot < layer.n_lru {
+                                layer.lru_last_tick[su - layer.n_hot] = tick;
+                            }
+                            dl.hot_slots.push(s);
+                            dl.hot_toks.push(t as i64);
+                            dl.hot_ws.push(ws[idx]);
                         } else {
-                            cold_groups.push((eid_u, cidx, vec![(t as i32, ws[idx])]));
+                            let cidx = (-(s + 1)) as usize;
+                            dl.cold_routes.push((eid_u, cidx, t as i32, ws[idx]));
                         }
                     }
                 }
             }
-        }
-        {
-            let ids_copy: Vec<i32> = bank.h_topk_ids.as_slice()[..n_routes_total].to_vec();
-            bank.record_dual_lane_hits(local_layer, &ids_copy, hot_slots.len(), n_routes_total);
-        }
+            bank.record_dual_lane_hits(local_layer, dl.hot_slots.len(), n_routes_total);
 
-        // True 65/35 Dual-Lane Cold Split (4 <= n <= 24, matching ReVolta Stage 2 Hybrid):
-        // Stream 65% of unique cold misses via async PCIe DMA directly into live 9-slot LRU VRAM
-        // (with `ovf_gpu` fallback) while 35% run concurrently on Zen 4 AVX-512 — saturating both
-        // PCIe DMA + DDR5 CPU lanes and maintaining 35-40% temporal LRU hit rate across rounds!
-        cold_groups.sort_unstable_by(|a, b| b.2.len().cmp(&a.2.len()).then_with(|| a.0.cmp(&b.0)));
-        let layer_is_pinned = bank.layers[local_layer].cold_slabs.is_pinned();
-        let can_gpu_cold_lane = bank.ovf_gpu.is_some() || bank.layers[local_layer].n_lru > 0;
-        let gpu_cold_cap = if can_gpu_cold_lane && !cold_groups.is_empty() {
-            if cold_groups.len() == 1 {
-                usize::from(layer_is_pinned || cold_groups[0].2.len() >= 2)
-            } else {
-                let pct = if layer_is_pinned { 65 } else { 55 };
-                ((cold_groups.len() * pct + 50) / 100).clamp(1, EXL3_H2D_RING_SLOTS)
+            // Group cold routes into flat contiguous spans (zero heap allocations!).
+            dl.cold_routes
+                .sort_unstable_by_key(|&(eid, _, tok, _)| (eid, tok));
+            let mut ri = 0usize;
+            while ri < dl.cold_routes.len() {
+                let (eid, cidx, _, _) = dl.cold_routes[ri];
+                let mut end = ri + 1;
+                while end < dl.cold_routes.len() && dl.cold_routes[end].0 == eid {
+                    end += 1;
+                }
+                dl.cold_groups.push(ColdGroupSpan {
+                    eid,
+                    cidx,
+                    start: ri,
+                    len: end - ri,
+                });
+                ri = end;
             }
-        } else {
-            0
-        };
+            dl.cold_groups
+                .sort_unstable_by(|a, b| b.len.cmp(&a.len).then_with(|| a.eid.cmp(&b.eid)));
 
-        let mut gpu_cold_items: Vec<ColdExpertRoutes> = Vec::with_capacity(gpu_cold_cap);
-        let mut cpu_cold_toks: Vec<i32> = Vec::new();
-        let mut cpu_cold_cidxs: Vec<i32> = Vec::new();
-        let mut cpu_cold_ws: Vec<f32> = Vec::new();
-
-        for (gi, (eid, cidx, routes)) in cold_groups.into_iter().enumerate() {
-            if gi < gpu_cold_cap {
-                gpu_cold_items.push((eid, cidx, routes));
+            // True 65/35 Dual-Lane Cold Split (4 <= n <= 24): stream 65% of unique cold misses
+            // via async PCIe DMA into live LRU/ovf while 35% run concurrently on Zen 4 AVX-512.
+            let layer_is_pinned = bank.layers[local_layer].cold_slabs.is_pinned();
+            let can_gpu_cold_lane = bank.ovf_gpu.is_some() || bank.layers[local_layer].n_lru > 0;
+            let gpu_cold_cap = if can_gpu_cold_lane && !dl.cold_groups.is_empty() {
+                if dl.cold_groups.len() == 1 {
+                    usize::from(layer_is_pinned || dl.cold_groups[0].len >= 2)
+                } else {
+                    let pct = if layer_is_pinned { 65 } else { 55 };
+                    ((dl.cold_groups.len() * pct + 50) / 100).clamp(1, EXL3_H2D_RING_SLOTS)
+                }
             } else {
-                for (t, w) in routes {
-                    cpu_cold_toks.push(t);
-                    cpu_cold_cidxs.push(cidx as i32);
-                    cpu_cold_ws.push(w);
+                0
+            };
+
+            for grp in dl.cold_groups.iter().skip(gpu_cold_cap) {
+                for &(_, cidx, t, w) in &dl.cold_routes[grp.start..grp.start + grp.len] {
+                    dl.cpu_cold_toks.push(t);
+                    dl.cpu_cold_cidxs.push(cidx as i32);
+                    dl.cpu_cold_ws.push(w);
                 }
             }
-        }
 
-        // 1. Launch async AVX-512 CPU cold lane FIRST so Zen 4 threads start immediately.
-        let has_cpu_cold = !cpu_cold_toks.is_empty();
-        if has_cpu_cold {
-            let layer = &bank.layers[local_layer];
-            let job = Exl3CpuJobArgs {
-                out_fp32: HostMutPtr::from_mut_slice(
-                    &mut bank.h_cpu_out_fp32.as_mut_slice()[..n * h],
-                ),
-                x_fp16: HostPtr::from_slice(&bank.h_x_fp16.as_slice()[..n * h]),
-                route_tok_idx: &cpu_cold_toks,
-                route_cold_idx: &cpu_cold_cidxs,
-                route_weights: &cpu_cold_ws,
-                cold_packed: HostPtr::from_slice(layer.cold_slabs.as_slice()),
-                slab_bytes: layer.layout.slab_bytes,
-                num_tokens,
-                num_cold: layer.n_cold as i32,
-                geom: layer.geom,
-                offsets: layer.offsets(),
-            }
-            .to_desc()?;
-            bank.cpu_pool.submit(&job)?;
-        }
-
-        // 2. Zero output and launch GPU hot/LRU lane immediately on `stream`!
-        ops_mem::memset_async(out_fp32_ptr, 0, n * h * 4, stream)?;
-        let mut hot_nt = 0usize;
-        if !hot_slots.is_empty() {
-            let split_k = if num_tokens <= 8 { 2 } else { 1 };
-            hot_nt = Self::launch_exl3_grouped_batch(
-                bank,
-                local_layer,
-                &hot_slots,
-                &hot_toks,
-                &hot_ws,
-                0,
-                0,
-                x_in_ptr,
-                out_fp32_ptr,
-                split_k,
-                stream,
-            )?;
-        }
-
-        // 3. Stage GPU-cold slabs on `h2d_stream` directly into live 9-slot LRU (never evicting
-        //    slots touched at `tick`) or `ovf_gpu` fallback, overlapping GPU hot + CPU AVX-512!
-        if !gpu_cold_items.is_empty() {
-            let mut gpu_cold_slots: Vec<i32> = Vec::new();
-            let mut gpu_cold_toks: Vec<i64> = Vec::new();
-            let mut gpu_cold_ws: Vec<f32> = Vec::new();
-            let mut any_lru_updated = false;
-            for (ring_slot, (eid, cidx, routes)) in gpu_cold_items.iter().enumerate() {
-                let (slot_id, updated) =
-                    bank.stage_dual_lane_cold_async(local_layer, *eid, *cidx, ring_slot, tick)?;
-                any_lru_updated |= updated;
-                for &(t, w) in routes {
-                    gpu_cold_slots.push(slot_id);
-                    gpu_cold_toks.push(t as i64);
-                    gpu_cold_ws.push(w);
-                }
-            }
-            let last_ev = gpu_cold_items.len() - 1;
-            ops_mem::stream_wait_event(stream, &bank.ev_h2d_ring[last_ev])?;
-            Self::launch_exl3_grouped_batch(
-                bank,
-                local_layer,
-                &gpu_cold_slots,
-                &gpu_cold_toks,
-                &gpu_cold_ws,
-                hot_slots.len(),
-                hot_nt,
-                x_in_ptr,
-                out_fp32_ptr,
-                0,
-                stream,
-            )?;
-            if any_lru_updated {
+            // 1. Launch async AVX-512 CPU cold lane FIRST so Zen 4 threads start immediately.
+            let has_cpu_cold = !dl.cpu_cold_toks.is_empty();
+            if has_cpu_cold {
                 let layer = &bank.layers[local_layer];
-                layer
-                    .d_slot_map
-                    .copy_from_host_slice(&layer.slot_map_host, stream)?;
+                let job = Exl3CpuJobArgs {
+                    out_fp32: HostMutPtr::from_mut_slice(
+                        &mut bank.h_cpu_out_fp32.as_mut_slice()[..n * h],
+                    ),
+                    x_fp16: HostPtr::from_slice(&bank.h_x_fp16.as_slice()[..n * h]),
+                    route_tok_idx: &dl.cpu_cold_toks,
+                    route_cold_idx: &dl.cpu_cold_cidxs,
+                    route_weights: &dl.cpu_cold_ws,
+                    cold_packed: HostPtr::from_slice(layer.cold_slabs.as_slice()),
+                    slab_bytes: layer.layout.slab_bytes,
+                    num_tokens,
+                    num_cold: layer.n_cold as i32,
+                    geom: layer.geom,
+                    offsets: layer.offsets(),
+                }
+                .to_desc()?;
+                bank.cpu_pool.submit(&job)?;
             }
-        }
 
-        if has_cpu_cold {
-            let _cpu_ms = bank.cpu_pool.wait()?;
-            ops_mem::memcpy_h2d_slice_async(
-                d_cpu_out_mut,
-                &bank.h_cpu_out_fp32.as_slice()[..n * h],
-                stream,
-            )?;
-            ops_exl3::add_fp32_inplace(out_fp32_ptr, d_cpu_out_ro, (n * h) as i64, stream)?;
-        }
-        Ok(())
+            // 2. Zero output and launch GPU hot/LRU lane immediately on `stream`!
+            ops_mem::memset_async(out_fp32_ptr, 0, n * h * 4, stream)?;
+            let mut hot_nt = 0usize;
+            if !dl.hot_slots.is_empty() {
+                let split_k = if num_tokens <= 8 { 2 } else { 1 };
+                hot_nt = Self::launch_exl3_grouped_batch(
+                    bank,
+                    local_layer,
+                    &dl.hot_slots,
+                    &dl.hot_toks,
+                    &dl.hot_ws,
+                    0,
+                    0,
+                    x_in_ptr,
+                    out_fp32_ptr,
+                    split_k,
+                    stream,
+                )?;
+            }
+
+            // 3. Stage GPU-cold slabs on `h2d_stream` directly into live LRU or `ovf_gpu`.
+            if gpu_cold_cap > 0 {
+                let mut any_lru_updated = false;
+                for (ring_slot, grp) in dl.cold_groups[..gpu_cold_cap].iter().enumerate() {
+                    let (slot_id, updated) = bank.stage_dual_lane_cold_async(
+                        local_layer,
+                        grp.eid,
+                        grp.cidx,
+                        ring_slot,
+                        tick,
+                    )?;
+                    any_lru_updated |= updated;
+                    for &(_, _, t, w) in &dl.cold_routes[grp.start..grp.start + grp.len] {
+                        dl.gpu_cold_slots.push(slot_id);
+                        dl.gpu_cold_toks.push(t as i64);
+                        dl.gpu_cold_ws.push(w);
+                    }
+                }
+                ops_mem::stream_wait_event(stream, &bank.ev_h2d_ring[gpu_cold_cap - 1])?;
+                Self::launch_exl3_grouped_batch(
+                    bank,
+                    local_layer,
+                    &dl.gpu_cold_slots,
+                    &dl.gpu_cold_toks,
+                    &dl.gpu_cold_ws,
+                    dl.hot_slots.len(),
+                    hot_nt,
+                    x_in_ptr,
+                    out_fp32_ptr,
+                    0,
+                    stream,
+                )?;
+                if any_lru_updated {
+                    bank.upload_slot_map(local_layer, stream)?;
+                }
+            }
+
+            if has_cpu_cold {
+                let _cpu_ms = bank.cpu_pool.wait()?;
+                ops_mem::memcpy_h2d_slice_async(
+                    d_cpu_out_mut,
+                    &bank.h_cpu_out_fp32.as_slice()[..n * h],
+                    stream,
+                )?;
+                ops_exl3::add_fp32_inplace(out_fp32_ptr, d_cpu_out_ro, (n * h) as i64, stream)?;
+            }
+            Ok(())
+        })();
+        bank.dl_scratch = dl;
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -711,17 +705,19 @@ impl DeepseekV41Rank {
         split_k_override: i32,
         stream: OnecatStream,
     ) -> Result<usize> {
-        let (tile_slot, tile_m, tile_routes, max_m) = build_decode_tiles(route_slots);
         let nr = route_slots.len();
-        let nt = tile_slot.len();
         let tr_off = t_off * 4;
-        let tr_len = tile_routes.len();
+        let (nt, max_m) = build_decode_tiles_into(
+            route_slots,
+            &mut bank.tile_pairs,
+            &mut bank.h_tile_slot.as_mut_slice()[t_off..],
+            &mut bank.h_tile_m.as_mut_slice()[t_off..],
+            &mut bank.h_tile_routes.as_mut_slice()[tr_off..],
+        );
+        let tr_len = nt * 4;
         bank.h_route_slots.as_mut_slice()[r_off..r_off + nr].copy_from_slice(route_slots);
         bank.h_route_tokens.as_mut_slice()[r_off..r_off + nr].copy_from_slice(route_toks);
         bank.h_route_weights.as_mut_slice()[r_off..r_off + nr].copy_from_slice(route_ws);
-        bank.h_tile_slot.as_mut_slice()[t_off..t_off + nt].copy_from_slice(&tile_slot);
-        bank.h_tile_m.as_mut_slice()[t_off..t_off + nt].copy_from_slice(&tile_m);
-        bank.h_tile_routes.as_mut_slice()[tr_off..tr_off + tr_len].copy_from_slice(&tile_routes);
         ops_mem::memcpy_h2d_slice_async(
             DeviceMutPtr::from_buf_offset(&bank.d_route_slots, r_off * 4),
             &bank.h_route_slots.as_slice()[r_off..r_off + nr],

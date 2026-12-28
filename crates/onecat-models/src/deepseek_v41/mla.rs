@@ -61,8 +61,8 @@ impl DeepseekV41Rank {
                                 x_fp16: DevicePtr::from_buf(&self.d_block_in),
                                 wkv_fp16: comp.wkv_weight,
                                 wgate_fp16: wgate_w,
-                                out_kv_fp32: DeviceMutPtr::from_buf(&self.d_c2_kv_fp32),
-                                out_score_fp32: DeviceMutPtr::from_buf(&self.d_c2_score_fp32),
+                                out_kv_fp32: self.c2_kv_mut(),
+                                out_score_fp32: self.c2_score_mut(),
                                 ws_part_fp32: ws_ptr,
                                 ws_bytes,
                                 m: num_tokens,
@@ -76,7 +76,7 @@ impl DeepseekV41Rank {
                     a: self.d_block_in.as_ptr(),
                     b: comp.wkv_weight.as_ptr(),
                     bias: ptr::null(),
-                    c: self.d_c2_kv_fp32.as_mut_ptr(),
+                    c: self.c2_kv_mut().as_mut_ptr(),
                     m: num_tokens,
                     n: 512,
                     k: self.hidden_size,
@@ -90,7 +90,7 @@ impl DeepseekV41Rank {
                     a: self.d_block_in.as_ptr(),
                     b: wgate_w.as_ptr(),
                     bias: ptr::null(),
-                    c: self.d_c2_score_fp32.as_mut_ptr(),
+                    c: self.c2_score_mut().as_mut_ptr(),
                     m: num_tokens,
                     n: 512,
                     k: self.hidden_size,
@@ -106,8 +106,8 @@ impl DeepseekV41Rank {
                 .ok_or_else(|| anyhow::anyhow!("ratio-2 compressor requires C2 state"))?;
             if self.verify_save_c2 {
                 ops_mla::attn_c2_save_verify_fp32(
-                    DevicePtr::from_buf(&self.d_c2_kv_fp32),
-                    DevicePtr::from_buf(&self.d_c2_score_fp32),
+                    self.c2_kv_ptr(),
+                    self.c2_score_ptr(),
                     DeviceMutPtr::from_buf(&self.c2_verify_hists[c2_slot]),
                     num_tokens,
                     stream,
@@ -115,8 +115,8 @@ impl DeepseekV41Rank {
             }
             ops_mla::attn_c2_pool_norm_fp16(
                 &OnecatC2PoolNormDesc {
-                    kv_fp32: DevicePtr::from_buf(&self.d_c2_kv_fp32).as_typed_ptr::<f32>(),
-                    score_fp32: DevicePtr::from_buf(&self.d_c2_score_fp32).as_typed_ptr::<f32>(),
+                    kv_fp32: self.c2_kv_ptr().as_typed_ptr::<f32>(),
+                    score_fp32: self.c2_score_ptr().as_typed_ptr::<f32>(),
                     norm_w_fp16: comp.norm_weight.as_ptr(),
                     positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
                     token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq)
@@ -127,7 +127,7 @@ impl DeepseekV41Rank {
                         .as_typed_ptr::<i32>(),
                     partial_state_fp32: DeviceMutPtr::from_buf(&self.c2_partial_states[c2_slot])
                         .as_typed_mut_ptr::<f32>(),
-                    out_fp16: self.d_comp_latent.as_mut_ptr(),
+                    out_fp16: self.comp_latent_mut().as_mut_ptr(),
                     num_seqs,
                     num_tokens,
                     eps: DSV41_RMS_EPS,
@@ -139,7 +139,7 @@ impl DeepseekV41Rank {
                 a: self.d_block_in.as_ptr(),
                 b: comp.wkv_weight.as_ptr(),
                 bias: ptr::null(),
-                c: self.d_comp_latent.as_mut_ptr(),
+                c: self.comp_latent_mut().as_mut_ptr(),
                 m: num_tokens,
                 n: 512,
                 k: self.hidden_size,
@@ -151,9 +151,9 @@ impl DeepseekV41Rank {
             ops_linear::gemm_fp16(sess, &wkv_desc, stream)?;
             ops_norm::rms_norm_fp16(
                 &OnecatRmsNormDesc {
-                    input: self.d_comp_latent.as_ptr(),
+                    input: self.comp_latent_ptr().as_ptr(),
                     weight: comp.norm_weight.as_ptr(),
-                    output: self.d_comp_latent.as_mut_ptr(),
+                    output: self.comp_latent_mut().as_mut_ptr(),
                     num_tokens,
                     hidden_size: 512,
                     eps: DSV41_RMS_EPS,
@@ -173,8 +173,8 @@ impl DeepseekV41Rank {
             linear_forward_fast(
                 wk,
                 sess,
-                DevicePtr::from_buf(&self.d_comp_latent),
-                DeviceMutPtr::from_buf(&self.d_idx_k),
+                self.comp_latent_ptr(),
+                self.idx_k_mut(),
                 num_tokens,
                 ws_ptr,
                 ws_bytes,
@@ -183,9 +183,9 @@ impl DeepseekV41Rank {
             if !idx.k_norm.is_null() {
                 ops_norm::rms_norm_fp16(
                     &OnecatRmsNormDesc {
-                        input: self.d_idx_k.as_ptr(),
+                        input: self.idx_k_ptr().as_ptr(),
                         weight: idx.k_norm.as_ptr(),
-                        output: self.d_idx_k.as_mut_ptr(),
+                        output: self.idx_k_mut().as_mut_ptr(),
                         num_tokens,
                         hidden_size: self.idx_dim,
                         eps: DSV41_RMS_EPS,
@@ -197,7 +197,7 @@ impl DeepseekV41Rank {
             }
             ops_mla::rope_apply_tail64_fp16(
                 &OnecatRopeTailDesc {
-                    x_inout: self.d_idx_k.as_mut_ptr(),
+                    x_inout: self.idx_k_mut().as_mut_ptr(),
                     cos_sin_cache: DevicePtr::from_buf(&self.compressed_rope_cache)
                         .as_typed_ptr::<f32>(),
                     positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
@@ -212,7 +212,7 @@ impl DeepseekV41Rank {
             )?;
             ops_mla::attn_paged_latent_write_int8(
                 &OnecatPagedLatentInt8WriteDesc {
-                    src_fp16: self.d_idx_k.as_ptr(),
+                    src_fp16: self.idx_k_ptr().as_ptr(),
                     kv_cache_i8: self.k_idx_i8[idx.idx_cache_slot].as_mut_ptr(),
                     kv_scales_fp32: DeviceMutPtr::from_buf(&self.k_idx_scales[idx.idx_cache_slot])
                         .as_typed_mut_ptr::<f32>(),
@@ -238,7 +238,7 @@ impl DeepseekV41Rank {
         // Rotate compressed latent at `pos - (ratio-1)` and write per-64-group INT8 into DCP cache.
         ops_mla::rope_apply_tail64_fp16(
             &OnecatRopeTailDesc {
-                x_inout: self.d_comp_latent.as_mut_ptr(),
+                x_inout: self.comp_latent_mut().as_mut_ptr(),
                 cos_sin_cache: DevicePtr::from_buf(&self.compressed_rope_cache)
                     .as_typed_ptr::<f32>(),
                 positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
@@ -253,7 +253,7 @@ impl DeepseekV41Rank {
         )?;
         ops_mla::attn_paged_latent_write_int8(
             &OnecatPagedLatentInt8WriteDesc {
-                src_fp16: self.d_comp_latent.as_ptr(),
+                src_fp16: self.comp_latent_ptr().as_ptr(),
                 kv_cache_i8: self.comp_kv_i8[comp.comp_cache_slot].as_mut_ptr(),
                 kv_scales_fp32: DeviceMutPtr::from_buf(&self.comp_kv_scales[comp.comp_cache_slot])
                     .as_typed_mut_ptr::<f32>(),
@@ -280,13 +280,13 @@ impl DeepseekV41Rank {
         {
             ops_mem::memcpy_d2d_async(
                 DeviceMutPtr::from_buf(&self.d_export_kv),
-                DevicePtr::from_buf(&self.d_comp_latent),
+                self.comp_latent_ptr(),
                 (num_tokens as usize) * 512 * 2,
                 stream,
             )?;
             ops_mem::memcpy_d2d_async(
                 DeviceMutPtr::from_buf(&self.d_export_idx_k),
-                DevicePtr::from_buf(&self.d_idx_k),
+                self.idx_k_ptr(),
                 (num_tokens as usize) * 128 * 2,
                 stream,
             )?;
@@ -538,8 +538,8 @@ impl DeepseekV41Rank {
             linear_forward_fast(
                 &layer.wo_b,
                 sess,
-                DevicePtr::from_buf(&self.d_o_mid),
-                DeviceMutPtr::from_buf(&self.d_block_out_fp16),
+                self.o_mid_ptr(),
+                self.block_out_fp16_mut(),
                 num_tokens,
                 ws_ptr,
                 ws_bytes,
@@ -549,8 +549,8 @@ impl DeepseekV41Rank {
         if self.tp_size > 1 && !skip_output_ar {
             ops_comm::all_reduce(
                 require_comm(comm, "MLA output all_reduce")?,
-                DevicePtr::from_buf(&self.d_block_out_fp16),
-                DeviceMutPtr::from_buf(&self.d_block_out_fp16),
+                self.block_out_fp16_ptr(),
+                self.block_out_fp16_mut(),
                 hidden_elems,
                 OnecatDtype::ONECAT_DTYPE_FP16,
                 stream,

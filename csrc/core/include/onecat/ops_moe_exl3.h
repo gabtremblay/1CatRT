@@ -43,6 +43,21 @@ typedef struct OnecatMoeExl3ReconstructDesc {
 OnecatStatus onecat_moe_exl3_reconstruct_fp16(
     const OnecatMoeExl3ReconstructDesc* desc, OnecatStream stream);
 
+typedef struct OnecatMoeExl3ReconstructExpertDesc {
+  void* w1_out_fp16;          // [nb_w13 * 16, kb_w13 * 16] FP16 row-major
+  void* w3_out_fp16;          // [nb_w13 * 16, kb_w13 * 16] FP16 row-major
+  void* w2_out_fp16;          // [kb_w13 * 16, nb_w13 * 16] FP16 row-major
+  const uint16_t* w1_trellis; // [kb_w13, nb_w13, 8 * k2] uint16
+  const uint16_t* w3_trellis; // [kb_w13, nb_w13, 8 * k2] uint16
+  const uint16_t* w2_trellis; // [nb_w13, kb_w13, 8 * k2] uint16
+  int32_t kb_w13;             // hidden_size / 16
+  int32_t nb_w13;             // inter_size / 16
+  int32_t k2;                 // 2*bpw in {2,3,4,5,6,7,8,10,12}
+} OnecatMoeExl3ReconstructExpertDesc;
+
+OnecatStatus onecat_moe_exl3_reconstruct_expert_fp16(
+    const OnecatMoeExl3ReconstructExpertDesc* desc, OnecatStream stream);
+
 typedef struct OnecatMoeExl3PrefillGatherDesc {
   void* x_rot_fp16;             // [num_projs, num_tokens, hidden_size] FP16
   const void* x_full_fp16;      // [total_tokens, hidden_size] FP16

@@ -1246,6 +1246,122 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
     }
   }
 
+  // --- 8c2. ReduceScatter FP16 & FP32 (small exact P2P + large multi-chunk H-MX8-CE) ---
+  {
+    struct RsCase {
+      size_t recv_count;
+      bool is_fp16;
+      bool inplace;
+    };
+    const RsCase cases[] = {
+        {4096u, true, false},
+        {4096u, false, false},
+        {1536u * 6144u, true, false},   // 6144x6144 FP16 split across TP4 (multi-chunk H-MX8-CE)
+        {1536u * 6144u, false, false},  // 6144x6144 FP32 split across TP4 (multi-chunk H-MX8-CE)
+        {512u * 6144u, false, true},    // in-place recv_buf == send_buf (H-MX8-CE)
+    };
+    for (const auto& tc : cases) {
+      const size_t elem_b = tc.is_fp16 ? sizeof(uint16_t) : sizeof(float);
+      const size_t recv_bytes = tc.recv_count * elem_b;
+      const size_t send_bytes = recv_bytes * static_cast<size_t>(W);
+      const OnecatDtype dt = tc.is_fp16 ? ONECAT_DTYPE_FP16 : ONECAT_DTYPE_FP32;
+      std::vector<void*> d_send(static_cast<size_t>(W), nullptr);
+      std::vector<void*> d_recv(static_cast<size_t>(W), nullptr);
+      std::vector<double> ref_fp64(tc.recv_count * static_cast<size_t>(W), 0.0);
+
+      for (int32_t r = 0; r < W; ++r) {
+        CHECK_OK(onecat_vram_alloc(sessions[static_cast<size_t>(r)], send_bytes,
+                                   &d_send[static_cast<size_t>(r)]));
+        if (tc.inplace) {
+          d_recv[static_cast<size_t>(r)] = d_send[static_cast<size_t>(r)];
+        } else {
+          CHECK_OK(onecat_vram_alloc(sessions[static_cast<size_t>(r)], recv_bytes,
+                                     &d_recv[static_cast<size_t>(r)]));
+        }
+        if (tc.is_fp16) {
+          std::vector<uint16_t> h_in(tc.recv_count * static_cast<size_t>(W));
+          for (size_t i = 0; i < h_in.size(); ++i) {
+            const float v =
+                0.25f * static_cast<float>((r + 1) * (static_cast<int>((i * 13 + r * 7) % 19) - 9)) *
+                0.1f;
+            h_in[i] = float_to_fp16(v);
+            ref_fp64[i] += static_cast<double>(fp16_to_float(h_in[i]));
+          }
+          CHECK_OK(onecat_memcpy_h2d_async(d_send[static_cast<size_t>(r)], h_in.data(),
+                                           send_bytes, streams[static_cast<size_t>(r)]));
+        } else {
+          std::vector<float> h_in(tc.recv_count * static_cast<size_t>(W));
+          for (size_t i = 0; i < h_in.size(); ++i) {
+            const float v =
+                0.25f * static_cast<float>((r + 1) * (static_cast<int>((i * 13 + r * 7) % 19) - 9)) *
+                0.1f;
+            h_in[i] = v;
+            ref_fp64[i] += static_cast<double>(v);
+          }
+          CHECK_OK(onecat_memcpy_h2d_async(d_send[static_cast<size_t>(r)], h_in.data(),
+                                           send_bytes, streams[static_cast<size_t>(r)]));
+        }
+      }
+      for (int32_t r = 0; r < W; ++r) {
+        CHECK_OK(onecat_stream_sync(streams[static_cast<size_t>(r)]));
+      }
+
+      const auto t0 = std::chrono::steady_clock::now();
+      CHECK_TRUE(
+          run_all_ranks([&](int32_t r) {
+            return onecat_comm_reduce_scatter(
+                       comms[static_cast<size_t>(r)], d_send[static_cast<size_t>(r)],
+                       d_recv[static_cast<size_t>(r)], tc.recv_count, dt,
+                       streams[static_cast<size_t>(r)]) == ONECAT_OK;
+          }),
+          "ReduceScatter failed");
+      for (int32_t r = 0; r < W; ++r) {
+        CHECK_OK(onecat_stream_sync(streams[static_cast<size_t>(r)]));
+      }
+      const double us = std::chrono::duration<double, std::micro>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+
+      double max_err = 0.0;
+      const double tol = (tc.recv_count * elem_b * static_cast<size_t>(W) >= 512u * 1024u)
+                             ? 0.08
+                             : (tc.is_fp16 ? 5e-3 : 1e-4);
+      for (int32_t r = 0; r < W; ++r) {
+        const size_t base = static_cast<size_t>(r) * tc.recv_count;
+        if (tc.is_fp16) {
+          std::vector<uint16_t> h_out(tc.recv_count);
+          CHECK_OK(onecat_memcpy_d2h_async(h_out.data(), d_recv[static_cast<size_t>(r)],
+                                           recv_bytes, streams[static_cast<size_t>(r)]));
+          CHECK_OK(onecat_stream_sync(streams[static_cast<size_t>(r)]));
+          for (size_t i = 0; i < tc.recv_count; i += 17) {
+            max_err = std::max(
+                max_err, std::fabs(static_cast<double>(fp16_to_float(h_out[i])) -
+                                   ref_fp64[base + i]));
+          }
+        } else {
+          std::vector<float> h_out(tc.recv_count);
+          CHECK_OK(onecat_memcpy_d2h_async(h_out.data(), d_recv[static_cast<size_t>(r)],
+                                           recv_bytes, streams[static_cast<size_t>(r)]));
+          CHECK_OK(onecat_stream_sync(streams[static_cast<size_t>(r)]));
+          for (size_t i = 0; i < tc.recv_count; i += 17) {
+            max_err = std::max(
+                max_err, std::fabs(static_cast<double>(h_out[i]) - ref_fp64[base + i]));
+          }
+        }
+        onecat_vram_free(sessions[static_cast<size_t>(r)],
+                         d_send[static_cast<size_t>(r)]);
+        if (!tc.inplace) {
+          onecat_vram_free(sessions[static_cast<size_t>(r)],
+                           d_recv[static_cast<size_t>(r)]);
+        }
+      }
+      std::printf("  [RS] %s recv=%zu (%s): %.1f us | max_err=%.3e (tol=%.3e)\n",
+                  tc.is_fp16 ? "FP16" : "FP32", tc.recv_count,
+                  tc.inplace ? "inplace" : "oop", us, max_err, tol);
+      CHECK_TRUE(max_err <= tol, "ReduceScatter numerical mismatch");
+    }
+  }
+
   // TP4 in-place AllGather. Each source uses 4 MiB chunks. A short
   // fifth chunk reuses the third chunk's staging slot while other CTAs may
   // still be reading it. Distinguish sources, offsets and successive calls.

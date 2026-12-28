@@ -276,6 +276,100 @@ hmx8_reduce_pxb_final_kernel(const float* __restrict__ keep_fp32, const int8_t* 
   }
 }
 
+template <typename T>
+__global__ void __launch_bounds__(kHmxThreadsPerCta)
+hmx8_encode_2q_kernel(const T* __restrict__ src0, const T* __restrict__ src1,
+                      int8_t* __restrict__ dst_q, __half* __restrict__ dst_s,
+                      int q_blocks) {
+  const int warp_id = (blockIdx.x * kHmxWarpsPerCta) + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  const int stride = gridDim.x * kHmxWarpsPerCta;
+  const int total = 2 * q_blocks;
+  for (int blk = warp_id; blk < total; blk += stride) {
+    const bool second = blk >= q_blocks;
+    const T* src = second ? src1 : src0;
+    const int sblk = second ? (blk - q_blocks) : blk;
+    float a, b, da, db;
+    hmx_load_pair(src, sblk * 32 + lane, a, b);
+    hmx_wht64_warp(a, b, lane);
+    hmx_quant64_warp(a, b, lane, blk, dst_q, dst_s, da, db);
+  }
+}
+
+template <typename T>
+__global__ void __launch_bounds__(kHmxThreadsPerCta)
+hmx8_reduce_tp2_rs_final_kernel(const T* __restrict__ local_src,
+                                const int8_t* __restrict__ peer_q,
+                                const __half* __restrict__ peer_s,
+                                T* __restrict__ out_dst, int num_blocks) {
+  const int warp_id = (blockIdx.x * kHmxWarpsPerCta) + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  const int stride = gridDim.x * kHmxWarpsPerCta;
+  for (int blk = warp_id; blk < num_blocks; blk += stride) {
+    float la, lb, pa, pb;
+    hmx_load_pair(local_src, blk * 32 + lane, la, lb);
+    hmx_wht64_warp(la, lb, lane);
+    hmx_dequant64_warp(peer_q, peer_s, lane, blk, pa, pb);
+    float sa = la + pa;
+    float sb = lb + pb;
+    hmx_wht64_warp(sa, sb, lane);
+    hmx_store_pair(out_dst, blk * 32 + lane, sa, sb);
+  }
+}
+
+template <typename T>
+__global__ void __launch_bounds__(kHmxThreadsPerCta)
+hmx8_reduce_pix_tp4_rs_kernel(const T* __restrict__ src0, const T* __restrict__ src1,
+                              const int8_t* __restrict__ peer_q,
+                              const __half* __restrict__ peer_s,
+                              float* __restrict__ keep_fp32,
+                              int8_t* __restrict__ send_q, __half* __restrict__ send_s,
+                              int q_blocks, bool keep_first) {
+  const int warp_id = (blockIdx.x * kHmxWarpsPerCta) + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  const int stride = gridDim.x * kHmxWarpsPerCta;
+  const int total = 2 * q_blocks;
+  auto* keep2 = reinterpret_cast<float2*>(keep_fp32);
+  for (int blk = warp_id; blk < total; blk += stride) {
+    const bool is_first = blk < q_blocks;
+    const T* src = is_first ? src0 : src1;
+    const int sblk = is_first ? blk : (blk - q_blocks);
+    float la, lb, pa, pb;
+    hmx_load_pair(src, sblk * 32 + lane, la, lb);
+    hmx_wht64_warp(la, lb, lane);
+    hmx_dequant64_warp(peer_q, peer_s, lane, blk, pa, pb);
+    const float sa = la + pa;
+    const float sb = lb + pb;
+    if (is_first == keep_first) {
+      keep2[sblk * 32 + lane] = make_float2(sa, sb);
+    } else {
+      float da, db;
+      hmx_quant64_warp(sa, sb, lane, sblk, send_q, send_s, da, db);
+    }
+  }
+}
+
+template <typename T>
+__global__ void __launch_bounds__(kHmxThreadsPerCta)
+hmx8_reduce_pxb_rs_final_kernel(const float* __restrict__ keep_fp32,
+                                const int8_t* __restrict__ peer_q,
+                                const __half* __restrict__ peer_s,
+                                T* __restrict__ out_dst, int num_blocks) {
+  const int warp_id = (blockIdx.x * kHmxWarpsPerCta) + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  const int stride = gridDim.x * kHmxWarpsPerCta;
+  const auto* keep2 = reinterpret_cast<const float2*>(keep_fp32);
+  for (int blk = warp_id; blk < num_blocks; blk += stride) {
+    const float2 lv = keep2[blk * 32 + lane];
+    float pa, pb;
+    hmx_dequant64_warp(peer_q, peer_s, lane, blk, pa, pb);
+    float sa = lv.x + pa;
+    float sb = lv.y + pb;
+    hmx_wht64_warp(sa, sb, lane);
+    hmx_store_pair(out_dst, blk * 32 + lane, sa, sb);
+  }
+}
+
 inline int hmx_grid(size_t num_blocks) {
   const int needed = static_cast<int>((num_blocks + kHmxWarpsPerCta - 1u) / kHmxWarpsPerCta);
   return std::max(1, std::min(needed, kHmxMaxGridBlocks));
@@ -470,6 +564,91 @@ OnecatStatus run_hmx8_ar_tp4(P2PGroup& g, int self, const T* inp, T* out, size_t
   return ONECAT_OK;
 }
 
+template <typename T>
+OnecatStatus run_hmx8_rs_tp2(P2PGroup& g, int self, const T* inp_base, T* out_base,
+                             size_t recv_count, size_t off_blocks, size_t nblk,
+                             cudaStream_t stream) {
+  Hmx8State& st = g.hmx8;
+  const P2PDevTable* tbl = g.dev_tables[self];
+  const int lrank = st.logical_rank[self];
+  const int pix_peer = st.pix_order[lrank ^ 1];
+  const uint32_t seq = ++st.seq[self];
+  const int ep = static_cast<int>(seq & 1u);
+  const size_t eoff = off_blocks * kHmxBlockElems;
+  int8_t *sq = nullptr, *pq = nullptr;
+  __half *ss = nullptr, *ps = nullptr;
+
+  hmx_split_pkt(hmx_send(st, self), nblk, sq, ss);
+  hmx8_encode_kernel<T><<<hmx_grid(nblk), kHmxThreadsPerCta, 0, stream>>>(
+      inp_base + static_cast<size_t>(pix_peer) * recv_count + eoff, sq, ss,
+      static_cast<int>(nblk));
+  ONECAT_CUDA_CHECK(cudaMemcpyAsync(hmx_rs_pix(st, pix_peer, ep), hmx_send(st, self),
+                                    hmx_packet_bytes(nblk), cudaMemcpyDeviceToDevice, stream));
+  hmx8_signal_kernel<<<1, 32, 0, stream>>>(hmx_flag(st, pix_peer, ep, kStageRsPix), seq);
+  hmx8_wait_kernel<<<1, 32, 0, stream>>>(tbl, hmx_flag(st, self, ep, kStageRsPix), seq);
+
+  hmx_split_pkt(hmx_rs_pix(st, self, ep), nblk, pq, ps);
+  hmx8_reduce_tp2_rs_final_kernel<T><<<hmx_grid(nblk), kHmxThreadsPerCta, 0, stream>>>(
+      inp_base + static_cast<size_t>(self) * recv_count + eoff, pq, ps, out_base + eoff,
+      static_cast<int>(nblk));
+  ONECAT_CUDA_CHECK(cudaGetLastError());
+  return ONECAT_OK;
+}
+
+template <typename T>
+OnecatStatus run_hmx8_rs_tp4(P2PGroup& g, int self, const T* inp_base, T* out_base,
+                             size_t recv_count, size_t off_blocks, size_t nblk,
+                             cudaStream_t stream) {
+  Hmx8State& st = g.hmx8;
+  const P2PDevTable* tbl = g.dev_tables[self];
+  const int lrank = st.logical_rank[self];
+  const int pix_peer = st.pix_order[lrank ^ 1];
+  const int pxb_peer = st.pix_order[lrank ^ 2];
+  const uint32_t seq = ++st.seq[self];
+  const int ep = static_cast<int>(seq & 1u);
+  const size_t eoff = off_blocks * kHmxBlockElems;
+
+  const int own_h = lrank & 1;
+  const int other_h = own_h ^ 1;
+  const bool keep_first = lrank < 2;
+  // Physical rank pairs sharing `own_h`: (pix_order[own_h], pix_order[own_h + 2]).
+  const int own_p0 = st.pix_order[own_h];
+  const int own_p1 = st.pix_order[own_h + 2];
+  const int oth_p0 = st.pix_order[other_h];
+  const int oth_p1 = st.pix_order[other_h + 2];
+
+  int8_t *sq = nullptr, *pq = nullptr;
+  __half *ss = nullptr, *ps = nullptr;
+
+  hmx_split_pkt(hmx_send(st, self), 2u * nblk, sq, ss);
+  hmx8_encode_2q_kernel<T><<<hmx_grid(2u * nblk), kHmxThreadsPerCta, 0, stream>>>(
+      inp_base + static_cast<size_t>(oth_p0) * recv_count + eoff,
+      inp_base + static_cast<size_t>(oth_p1) * recv_count + eoff, sq, ss,
+      static_cast<int>(nblk));
+  ONECAT_CUDA_CHECK(cudaMemcpyAsync(hmx_rs_pix(st, pix_peer, ep), hmx_send(st, self),
+                                    hmx_packet_bytes(2u * nblk), cudaMemcpyDeviceToDevice, stream));
+  hmx8_signal_kernel<<<1, 32, 0, stream>>>(hmx_flag(st, pix_peer, ep, kStageRsPix), seq);
+  hmx8_wait_kernel<<<1, 32, 0, stream>>>(tbl, hmx_flag(st, self, ep, kStageRsPix), seq);
+
+  hmx_split_pkt(hmx_rs_pix(st, self, ep), 2u * nblk, pq, ps);
+  hmx_split_pkt(hmx_send(st, self), nblk, sq, ss);
+  hmx8_reduce_pix_tp4_rs_kernel<T><<<hmx_grid(2u * nblk), kHmxThreadsPerCta, 0, stream>>>(
+      inp_base + static_cast<size_t>(own_p0) * recv_count + eoff,
+      inp_base + static_cast<size_t>(own_p1) * recv_count + eoff, pq, ps,
+      st.local_fp32_accum[self], sq, ss, static_cast<int>(nblk), keep_first);
+
+  ONECAT_CUDA_CHECK(cudaMemcpyAsync(hmx_rs_pxb(st, pxb_peer, ep), hmx_send(st, self),
+                                    hmx_packet_bytes(nblk), cudaMemcpyDeviceToDevice, stream));
+  hmx8_signal_kernel<<<1, 32, 0, stream>>>(hmx_flag(st, pxb_peer, ep, kStageRsPxb), seq);
+  hmx8_wait_kernel<<<1, 32, 0, stream>>>(tbl, hmx_flag(st, self, ep, kStageRsPxb), seq);
+
+  hmx_split_pkt(hmx_rs_pxb(st, self, ep), nblk, pq, ps);
+  hmx8_reduce_pxb_rs_final_kernel<T><<<hmx_grid(nblk), kHmxThreadsPerCta, 0, stream>>>(
+      st.local_fp32_accum[self], pq, ps, out_base + eoff, static_cast<int>(nblk));
+  ONECAT_CUDA_CHECK(cudaGetLastError());
+  return ONECAT_OK;
+}
+
 }  // namespace
 
 OnecatStatus p2p_hmx8_init(P2PGroup& g) {
@@ -541,6 +720,14 @@ void preload_comm_hmx8_module() {
   (void)cudaFuncGetAttributes(&attr, hmx8_reduce_pix_tp4_kernel<float>);
   (void)cudaFuncGetAttributes(&attr, hmx8_reduce_pxb_final_kernel<float>);
   (void)cudaFuncGetAttributes(&attr, hmx8_encode_local_fp16_kernel);
+  (void)cudaFuncGetAttributes(&attr, hmx8_encode_2q_kernel<__half>);
+  (void)cudaFuncGetAttributes(&attr, hmx8_reduce_tp2_rs_final_kernel<__half>);
+  (void)cudaFuncGetAttributes(&attr, hmx8_reduce_pix_tp4_rs_kernel<__half>);
+  (void)cudaFuncGetAttributes(&attr, hmx8_reduce_pxb_rs_final_kernel<__half>);
+  (void)cudaFuncGetAttributes(&attr, hmx8_encode_2q_kernel<float>);
+  (void)cudaFuncGetAttributes(&attr, hmx8_reduce_tp2_rs_final_kernel<float>);
+  (void)cudaFuncGetAttributes(&attr, hmx8_reduce_pix_tp4_rs_kernel<float>);
+  (void)cudaFuncGetAttributes(&attr, hmx8_reduce_pxb_rs_final_kernel<float>);
 }
 
 bool p2p_hmx8_try_all_reduce(OnecatComm comm, const void* send_buf, void* recv_buf, size_t count,
@@ -671,6 +858,51 @@ bool p2p_hmx8_try_all_gather(OnecatComm comm, const void* send_buf, void* recv_b
   }
   const cudaError_t last_err = cudaGetLastError();
   *out_status = (last_err == cudaSuccess) ? ONECAT_OK : ONECAT_ERR_CUDA;
+  return true;
+}
+
+bool p2p_hmx8_try_reduce_scatter(OnecatComm comm, const void* send_buf, void* recv_buf,
+                                 size_t recv_count, OnecatDtype dtype, OnecatStream stream,
+                                 OnecatStatus* out_status) {
+  auto& g = *comm->p2p_group;
+  const int32_t W = g.world_size;
+  if (!g.hmx8.enabled || comm->has_nvlink_p2p || (W != 2 && W != 4)) return false;
+  if (dtype != ONECAT_DTYPE_FP16 && dtype != ONECAT_DTYPE_FP32) return false;
+  const size_t elem_b = (dtype == ONECAT_DTYPE_FP16) ? 2u : 4u;
+  if ((recv_count % kHmxBlockElems) != 0u ||
+      recv_count * elem_b * static_cast<size_t>(W) < kHmxMinBytes) {
+    return false;
+  }
+  const size_t align_mask = (dtype == ONECAT_DTYPE_FP16) ? 3u : 7u;
+  if (((reinterpret_cast<uintptr_t>(send_buf) | reinterpret_cast<uintptr_t>(recv_buf)) &
+       align_mask) != 0u) {
+    return false;
+  }
+  cudaStream_t cu_stream = detail::unwrap_stream(stream);
+  cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(cu_stream, &cap_st) == cudaSuccess &&
+      cap_st != cudaStreamCaptureStatusNone) {
+    return false;
+  }
+  const int self = comm->rank;
+  const size_t part_blocks = recv_count / kHmxBlockElems;
+  const size_t step = (W == 2) ? kHmxMaxHalfBlocks : kHmxMaxQuarterBlocks;
+  OnecatStatus st = ONECAT_OK;
+  for (size_t off = 0u; off < part_blocks && st == ONECAT_OK; off += step) {
+    const size_t nblk = std::min(step, part_blocks - off);
+    if (dtype == ONECAT_DTYPE_FP16) {
+      const auto* ci = static_cast<const __half*>(send_buf);
+      auto* co = static_cast<__half*>(recv_buf);
+      st = (W == 2) ? run_hmx8_rs_tp2<__half>(g, self, ci, co, recv_count, off, nblk, cu_stream)
+                    : run_hmx8_rs_tp4<__half>(g, self, ci, co, recv_count, off, nblk, cu_stream);
+    } else {
+      const auto* ci = static_cast<const float*>(send_buf);
+      auto* co = static_cast<float*>(recv_buf);
+      st = (W == 2) ? run_hmx8_rs_tp2<float>(g, self, ci, co, recv_count, off, nblk, cu_stream)
+                    : run_hmx8_rs_tp4<float>(g, self, ci, co, recv_count, off, nblk, cu_stream);
+    }
+  }
+  *out_status = st;
   return true;
 }
 

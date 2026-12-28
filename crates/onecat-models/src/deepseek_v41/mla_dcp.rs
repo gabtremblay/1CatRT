@@ -56,7 +56,7 @@ impl DeepseekV41Rank {
             linear_forward_fast(
                 &idx.wq_b,
                 sess,
-                DevicePtr::from_buf(&self.d_q_latent),
+                self.q_latent_ptr(),
                 DeviceMutPtr::from_buf(&self.d_idx_q),
                 num_tokens,
                 ws_ptr,

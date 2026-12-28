@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
+use onecat_ops::mla as ops_mla;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, GraphCache, OnecatStream, Session, device_query,
+    Comm, DeviceBuffer, DeviceMutPtr, GraphCache, OnecatStream, PinnedBuf, Session, device_query,
 };
 use onecat_plan::model_config::ModelSources;
 use onecat_plan::{AccelDecision, SM70ExecutionPlan, SpecAccelPolicy};
@@ -23,10 +24,95 @@ use super::DeepseekV41Rank;
 use super::types::{
     DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_META_OFF_ANCHORS,
     DSPARK_META_OFF_MARKOV_PREV, DSPARK_META_OFF_POSITIONS, DSPARK_META_OFF_SLOTS,
-    DSPARK_META_OFF_TOKENS, DSPARK_NOISE_TOKEN_ID,
+    DSPARK_META_OFF_TOKENS, DSPARK_NOISE_TOKEN_ID, DSPARK_VERIFY_K,
 };
 
 const SINGLE_NODE_DSPARK_VRAM_RESERVE_BYTES: usize = 2_300_000_000;
+
+pub(super) type CompKvCacheSet = (
+    Vec<DeviceBuffer>,
+    Vec<DeviceBuffer>,
+    Vec<DeviceBuffer>,
+    Vec<DeviceBuffer>,
+);
+
+pub(super) fn alloc_comp_kv_caches(
+    sess: &Session,
+    comp_cache_ratios: &[i32],
+    block_size: i32,
+    total_phys_blocks: usize,
+    stream: OnecatStream,
+) -> Result<CompKvCacheSet> {
+    let mut comp_kv_i8 = Vec::with_capacity(comp_cache_ratios.len());
+    let mut comp_kv_scales = Vec::with_capacity(comp_cache_ratios.len());
+    let mut k_idx_i8 = Vec::with_capacity(comp_cache_ratios.len());
+    let mut k_idx_scales = Vec::with_capacity(comp_cache_ratios.len());
+    for &r in comp_cache_ratios {
+        let comp_bs = (block_size / r.max(1)) as usize;
+        comp_kv_i8.push(sess.alloc_zeroed(total_phys_blocks * comp_bs * 512, stream)?);
+        comp_kv_scales.push(sess.alloc_zeroed(total_phys_blocks * comp_bs * 8 * 4, stream)?);
+        k_idx_i8.push(sess.alloc_zeroed(total_phys_blocks * comp_bs * 128, stream)?);
+        k_idx_scales.push(sess.alloc_zeroed(total_phys_blocks * comp_bs * 2 * 4, stream)?);
+    }
+    Ok((comp_kv_i8, comp_kv_scales, k_idx_i8, k_idx_scales))
+}
+
+pub(super) fn alloc_dsv41_rope_caches(
+    sess: &Session,
+    max_rope_pos: i32,
+    stream: OnecatStream,
+) -> Result<(DeviceBuffer, DeviceBuffer)> {
+    let window_rope_cache = sess.alloc_buffer((max_rope_pos as usize) * 64 * 4)?;
+    let compressed_rope_cache = sess.alloc_buffer((max_rope_pos as usize) * 64 * 4)?;
+    ops_mla::rope_init_cache(
+        DeviceMutPtr::from_buf(&window_rope_cache),
+        max_rope_pos,
+        false,
+        stream,
+    )?;
+    ops_mla::rope_init_cache(
+        DeviceMutPtr::from_buf(&compressed_rope_cache),
+        max_rope_pos,
+        true,
+        stream,
+    )?;
+    Ok((window_rope_cache, compressed_rope_cache))
+}
+
+pub(super) struct VerifyCopyScratch {
+    pub(super) c2_verify_hists: Vec<DeviceBuffer>,
+    pub(super) c2_slot_hists: Vec<DeviceBuffer>,
+    pub(super) d_kv_copy_src: DeviceBuffer,
+    pub(super) d_kv_copy_dst: DeviceBuffer,
+    pub(super) h_kv_copy_src: PinnedBuf<i32>,
+    pub(super) h_kv_copy_dst: PinnedBuf<i32>,
+}
+
+pub(super) fn alloc_dsv41_verify_scratch(
+    sess: &Session,
+    num_c2_states: usize,
+    max_verify_tokens: usize,
+    active_state_slots: usize,
+    max_batch: usize,
+    stream: OnecatStream,
+) -> Result<VerifyCopyScratch> {
+    let mut c2_verify_hists = Vec::with_capacity(num_c2_states);
+    let mut c2_slot_hists = Vec::with_capacity(num_c2_states);
+    for _ in 0..num_c2_states {
+        c2_verify_hists.push(sess.alloc_zeroed(max_verify_tokens * 2 * 512 * 4, stream)?);
+        c2_slot_hists
+            .push(sess.alloc_zeroed(active_state_slots * DSPARK_VERIFY_K * 2 * 512 * 4, stream)?);
+    }
+    let max_kv_copy_pairs = (max_batch * 2).max(16);
+    Ok(VerifyCopyScratch {
+        c2_verify_hists,
+        c2_slot_hists,
+        d_kv_copy_src: sess.alloc_zeroed(max_kv_copy_pairs * 4, stream)?,
+        d_kv_copy_dst: sess.alloc_zeroed(max_kv_copy_pairs * 4, stream)?,
+        h_kv_copy_src: PinnedBuf::zeroed(max_kv_copy_pairs)?,
+        h_kv_copy_dst: PinnedBuf::zeroed(max_kv_copy_pairs)?,
+    })
+}
 
 /// Resolves the smallest captured CUDA Graph batch bucket `>= actual_b` for `base` (`MTP_DRAFT`
 /// or `MTP_SYNC`), even when the engine passed `bucket_size = None` because verify uses Dual-Lane.

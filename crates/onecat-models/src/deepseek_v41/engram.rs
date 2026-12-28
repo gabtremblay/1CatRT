@@ -212,6 +212,7 @@ impl DeepseekV41Rank {
         comm: Option<&Comm>,
         engram: &EngramGpuWeights,
         num_tokens: i32,
+        hc_sp_chunk: Option<usize>,
         stream: OnecatStream,
     ) -> Result<()> {
         let channel = &self.engram_channels[engram.channel];
@@ -281,7 +282,12 @@ impl DeepseekV41Rank {
         let run_gate_span = |range_start: usize, range_end: usize| -> Result<()> {
             let mut start = range_start;
             while start < range_end {
-                let rows = (range_end - start).min(chunk);
+                let rows = if let Some(sp) = hc_sp_chunk {
+                    let rank_end = ((start / sp) + 1) * sp;
+                    (range_end.min(rank_end) - start).min(chunk)
+                } else {
+                    (range_end - start).min(chunk)
+                };
                 let local_ptr =
                     DevicePtr::from_buf_offset(self.engram_local_buf(), start * local_cols * 2);
                 let gathered_ptr = if self.tp_size > 1 {
@@ -303,25 +309,35 @@ impl DeepseekV41Rank {
                     local_ptr
                 };
 
-                let hidden_ptr =
-                    DeviceMutPtr::from_buf_offset(&self.d_hidden_fp32, start * hidden_stride_bytes);
-                ops_mhc::ngram_embed_gate_fp32(
-                    &OnecatNgramGateDesc {
-                        key: gathered_ptr.as_ptr(),
-                        q_weight_fp32: DevicePtr::from_buf(&engram.q_weight_fp32)
-                            .as_typed_ptr::<f32>(),
-                        k_weight_fp32: DevicePtr::from_buf(&engram.k_weight_fp32)
-                            .as_typed_ptr::<f32>(),
-                        hidden_inout_fp32: hidden_ptr.as_typed_mut_ptr::<f32>(),
-                        num_tokens: rows as i32,
-                        hidden_size: self.hidden_size,
-                        tp_size: self.tp_size as i32,
-                        local_cols: engram.local_cols,
-                        eps: DSV41_RMS_EPS,
-                        ..Default::default()
-                    },
-                    stream,
-                )?;
+                let local_hidden_row = if let Some(sp) = hc_sp_chunk {
+                    let owner = start / sp;
+                    (self.rank == owner).then_some(start - owner * sp)
+                } else {
+                    Some(start)
+                };
+                if let Some(row_off) = local_hidden_row {
+                    let hidden_ptr = DeviceMutPtr::from_buf_offset(
+                        &self.d_hidden_fp32,
+                        row_off * hidden_stride_bytes,
+                    );
+                    ops_mhc::ngram_embed_gate_fp32(
+                        &OnecatNgramGateDesc {
+                            key: gathered_ptr.as_ptr(),
+                            q_weight_fp32: DevicePtr::from_buf(&engram.q_weight_fp32)
+                                .as_typed_ptr::<f32>(),
+                            k_weight_fp32: DevicePtr::from_buf(&engram.k_weight_fp32)
+                                .as_typed_ptr::<f32>(),
+                            hidden_inout_fp32: hidden_ptr.as_typed_mut_ptr::<f32>(),
+                            num_tokens: rows as i32,
+                            hidden_size: self.hidden_size,
+                            tp_size: self.tp_size as i32,
+                            local_cols: engram.local_cols,
+                            eps: DSV41_RMS_EPS,
+                            ..Default::default()
+                        },
+                        stream,
+                    )?;
+                }
                 start += rows;
             }
             Ok(())

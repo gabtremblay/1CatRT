@@ -9,41 +9,120 @@ use onecat_ops::moe_exl3::{self as ops_exl3, Exl3CpuJobArgs, Exl3SlabTransferArg
 use onecat_ops::{DeviceMutPtr, HostMutPtr, HostPtr, OnecatStream};
 use tracing::warn;
 
-use super::exl3_bank::{EXL3_H2D_RING_SLOTS, EXL3_YOCO_TAIL_ROWS, Exl3TieredBank};
+use super::exl3_bank::{
+    EXL3_H2D_RING_SLOTS, EXL3_STRATA_BATCH, EXL3_YOCO_TAIL_ROWS, Exl3TieredBank,
+};
 
-/// Packs grouped GPU routes into up-to-4-token tiles for `decode_grouped_forward`.
-pub(super) fn build_decode_tiles(route_slots: &[i32]) -> (Vec<i32>, Vec<i32>, Vec<i32>, i32) {
-    let mut pairs: Vec<(i32, i32)> = route_slots
-        .iter()
-        .enumerate()
-        .map(|(r_idx, &slot)| (slot, r_idx as i32))
-        .collect();
-    pairs.sort_unstable_by_key(|&(slot, r_idx)| (slot, r_idx));
+/// Contiguous slice of routes for one unique cold expert in `DualLaneScratch::cold_routes`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ColdGroupSpan {
+    pub(super) eid: usize,
+    pub(super) cidx: usize,
+    pub(super) start: usize,
+    pub(super) len: usize,
+}
 
-    let mut tile_slot = Vec::with_capacity(pairs.len());
-    let mut tile_m = Vec::with_capacity(pairs.len());
-    let mut tile_routes = Vec::with_capacity(pairs.len() * 4);
+/// Pre-allocated per-bank scratch for Dual-Lane decode (`4 <= n <= 24`), eliminating all
+/// per-layer `Vec` heap allocations in `run_exl3_dual_lane_decode`.
+#[derive(Debug, Default)]
+pub(super) struct DualLaneScratch {
+    pub(super) hot_slots: Vec<i32>,
+    pub(super) hot_toks: Vec<i64>,
+    pub(super) hot_ws: Vec<f32>,
+    pub(super) cold_routes: Vec<(usize, usize, i32, f32)>,
+    pub(super) cold_groups: Vec<ColdGroupSpan>,
+    pub(super) gpu_cold_slots: Vec<i32>,
+    pub(super) gpu_cold_toks: Vec<i64>,
+    pub(super) gpu_cold_ws: Vec<f32>,
+    pub(super) cpu_cold_toks: Vec<i32>,
+    pub(super) cpu_cold_cidxs: Vec<i32>,
+    pub(super) cpu_cold_ws: Vec<f32>,
+}
+
+impl DualLaneScratch {
+    pub(super) fn with_capacity(max_routes: usize) -> Self {
+        Self {
+            hot_slots: Vec::with_capacity(max_routes),
+            hot_toks: Vec::with_capacity(max_routes),
+            hot_ws: Vec::with_capacity(max_routes),
+            cold_routes: Vec::with_capacity(max_routes),
+            cold_groups: Vec::with_capacity(max_routes.min(64)),
+            gpu_cold_slots: Vec::with_capacity(max_routes),
+            gpu_cold_toks: Vec::with_capacity(max_routes),
+            gpu_cold_ws: Vec::with_capacity(max_routes),
+            cpu_cold_toks: Vec::with_capacity(max_routes),
+            cpu_cold_cidxs: Vec::with_capacity(max_routes),
+            cpu_cold_ws: Vec::with_capacity(max_routes),
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear_for_step(&mut self) {
+        self.hot_slots.clear();
+        self.hot_toks.clear();
+        self.hot_ws.clear();
+        self.cold_routes.clear();
+        self.cold_groups.clear();
+        self.gpu_cold_slots.clear();
+        self.gpu_cold_toks.clear();
+        self.gpu_cold_ws.clear();
+        self.cpu_cold_toks.clear();
+        self.cpu_cold_cidxs.clear();
+        self.cpu_cold_ws.clear();
+    }
+}
+
+/// In-flight Phase-1 async Strata swap (`pack_slab_d2h` running on `h2d_stream`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PendingStrataSwap {
+    pub(super) local_layer: usize,
+    pub(super) hot_slot: usize,
+    pub(super) cold_idx: usize,
+    pub(super) hot_eid: usize,
+    pub(super) cold_eid: usize,
+}
+
+/// Packs grouped GPU routes directly into pre-allocated pinned tile slices (zero heap allocs).
+/// Returns `(num_tiles, max_m)`.
+pub(super) fn build_decode_tiles_into(
+    route_slots: &[i32],
+    tile_pairs: &mut Vec<(i32, i32)>,
+    out_tile_slot: &mut [i32],
+    out_tile_m: &mut [i32],
+    out_tile_routes: &mut [i32],
+) -> (usize, i32) {
+    tile_pairs.clear();
+    tile_pairs.extend(
+        route_slots
+            .iter()
+            .enumerate()
+            .map(|(r_idx, &slot)| (slot, r_idx as i32)),
+    );
+    tile_pairs.sort_unstable_by_key(|&(slot, r_idx)| (slot, r_idx));
+
+    let mut nt = 0usize;
     let mut max_m = 1i32;
-
     let mut i = 0usize;
-    while i < pairs.len() {
-        let slot = pairs[i].0;
+    while i < tile_pairs.len() {
+        let slot = tile_pairs[i].0;
         let mut end = i + 1;
-        while end < pairs.len() && pairs[end].0 == slot {
+        while end < tile_pairs.len() && tile_pairs[end].0 == slot {
             end += 1;
         }
-        for chunk in pairs[i..end].chunks(4) {
+        for chunk in tile_pairs[i..end].chunks(4) {
             let m = chunk.len() as i32;
             max_m = max_m.max(m);
-            tile_slot.push(slot);
-            tile_m.push(m);
+            out_tile_slot[nt] = slot;
+            out_tile_m[nt] = m;
+            let base = nt * 4;
             for j in 0..4 {
-                tile_routes.push(chunk.get(j).map_or(0, |&(_, r)| r));
+                out_tile_routes[base + j] = chunk.get(j).map_or(0, |&(_, r)| r);
             }
+            nt += 1;
         }
         i = end;
     }
-    (tile_slot, tile_m, tile_routes, max_m)
+    (nt, max_m)
 }
 
 /// Computes the starting row offset for YOCO tail trimming on the final layer.
@@ -55,13 +134,10 @@ pub(super) fn yoco_tail_start(
     logit_token_indices: Option<&[i32]>,
 ) -> usize {
     let n = num_tokens.max(0) as usize;
-    if !is_final_layer || n <= EXL3_YOCO_TAIL_ROWS {
-        return 0;
-    }
     let Some(indices) = logit_token_indices else {
         return 0;
     };
-    if indices.is_empty() {
+    if !is_final_layer || n <= EXL3_YOCO_TAIL_ROWS || indices.is_empty() {
         return 0;
     }
     let tail_start = n - EXL3_YOCO_TAIL_ROWS;
@@ -78,7 +154,6 @@ pub(super) fn yoco_tail_start(
 const EXL3_STRATA_EMA_DECAY: f32 = 0.985;
 const EXL3_PREFILL_EMA_DECAY: f32 = 0.85;
 
-/// Self-throttling Strata swap parameters chosen from the live hot-hit EMA.
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub(super) struct StrataCadence {
     pub(super) min_gap_rounds: u64,
@@ -87,37 +162,27 @@ pub(super) struct StrataCadence {
     pub(super) min_cold_heat: f32,
 }
 
-/// Computes self-throttling Strata swap cadence from the rolling hot-hit rate EMA.
-/// Adapts aggressively on domain shift (`hit_ema < 0.87`) and goes nearly silent once
-/// warm (`hit_ema >= 0.91`), matching ReVolta Stage 2 Hybrid Strata behavior.
+/// Self-throttling Strata swap cadence from rolling hot-hit EMA (ReVolta Stage 2 behavior).
 #[inline]
 pub(super) fn resolve_strata_cadence(hit_ema: f32) -> StrataCadence {
-    if hit_ema < 0.87 {
-        StrataCadence {
-            min_gap_rounds: 6,
-            max_swaps_per_step: 4,
-            ratio_thresh: 1.35,
-            min_cold_heat: 1.5,
-        }
+    let (min_gap_rounds, max_swaps_per_step, ratio_thresh, min_cold_heat) = if hit_ema < 0.87 {
+        (6, 4, 1.35, 1.5)
     } else if hit_ema < 0.91 {
-        StrataCadence {
-            min_gap_rounds: 16,
-            max_swaps_per_step: 2,
-            ratio_thresh: 1.60,
-            min_cold_heat: 2.0,
-        }
+        (16, 2, 1.60, 2.0)
     } else {
-        StrataCadence {
-            min_gap_rounds: 48,
-            max_swaps_per_step: 1,
-            ratio_thresh: 2.20,
-            min_cold_heat: 2.5,
-        }
+        (48, 1, 2.20, 2.5)
+    };
+    StrataCadence {
+        min_gap_rounds,
+        max_swaps_per_step,
+        ratio_thresh,
+        min_cold_heat,
     }
 }
 
 impl Exl3TieredBank {
-    /// Promotes cold expert `eid` (at `cold_idx`) into a layer's LRU slot via `stage_slab_h2d`.
+    /// Promotes cold expert `eid` (at `cold_idx`) into a layer's LRU slot via `stage_slab_h2d`
+    /// using the dedicated Strata bounce slot (zero `stream_sync` when pinned).
     pub(super) fn promote_cold_into_lru(
         &mut self,
         local_layer: usize,
@@ -125,6 +190,7 @@ impl Exl3TieredBank {
         cold_idx: usize,
         stream: OnecatStream,
     ) -> Result<Option<i32>> {
+        let strata_h2d_bounce_off = (EXL3_H2D_RING_SLOTS + 1) * self.max_slab_bytes;
         let layer = &mut self.layers[local_layer];
         let Some(lru_idx) = layer.pick_lru_victim(u64::MAX) else {
             return Ok(None);
@@ -149,7 +215,7 @@ impl Exl3TieredBank {
         let xfer = Exl3SlabTransferArgs {
             host_slab: HostMutPtr::from_mut_slice(slab_slice),
             host_pin_bounce: pin_bounce,
-            gpu_bounce: DeviceMutPtr::from_buf(&self.d_gpu_bounce),
+            gpu_bounce: DeviceMutPtr::from_buf_offset(&self.d_gpu_bounce, strata_h2d_bounce_off),
             bank: layer.gpu.mut_ptrs(),
             sizes: layer.gpu.sizes(),
             slot: gpu_slot as i32,
@@ -161,106 +227,148 @@ impl Exl3TieredBank {
         layer.lru_owner_eid[lru_idx] = eid as i32;
         layer.lru_last_tick[lru_idx] = self.lru_tick;
         layer.slot_map_host[eid] = gpu_slot as i32;
-        layer
-            .d_slot_map
-            .copy_from_host_slice(&layer.slot_map_host, stream)?;
-        ops_mem::stream_sync(stream)?;
+        self.upload_slot_map(local_layer, stream)?;
+        if is_pinned {
+            ops_mem::event_record(&self.ev_strata_h2d_done, stream)?;
+            self.strata_h2d_pending = true;
+        } else {
+            ops_mem::stream_sync(stream)?;
+        }
         Ok(Some(gpu_slot as i32))
     }
 
-    /// Performs an in-place Hot VRAM <-> Cold RAM swap for `(hot_slot, cold_idx)` on `local_layer`
-    /// using `pack_slab_d2h` + `stage_slab_h2d`. Caller MUST guarantee `doorbell_armed == false`
-    /// and no CPU cold job is in flight on `self.cpu_pool`.
-    pub(super) fn swap_vram_cold_inplace(
+    /// Phase 1 of Pipelined Zero-Sync Async Strata: enqueues up to `EXL3_STRATA_BATCH` read-only
+    /// `pack_slab_d2h` transfers on `h2d_stream` (bounce slot `EXL3_H2D_RING_SLOTS`, disjoint from
+    /// Phase-2 H2D slot `EXL3_H2D_RING_SLOTS + 1`), returning immediately with ZERO `stream_sync`.
+    fn start_async_strata_batch(
         &mut self,
-        local_layer: usize,
-        hot_slot: usize,
-        cold_idx: usize,
+        swaps: &[(usize, usize, usize)],
         stream: OnecatStream,
-    ) -> Result<bool> {
-        if self.doorbell_armed {
-            return Ok(false);
+    ) -> Result<usize> {
+        if self.doorbell_armed || !self.pending_strata_swaps.is_empty() || swaps.is_empty() {
+            return Ok(0);
         }
-        let layer = &mut self.layers[local_layer];
-        if hot_slot >= layer.n_hot || cold_idx >= layer.n_cold {
-            return Ok(false);
-        }
-        let hot_eid = layer.hot_expert_ids[hot_slot];
-        let cold_eid = layer.cold_expert_ids[cold_idx];
-        if hot_eid == cold_eid {
-            return Ok(false);
-        }
-
-        // If `cold_eid` is currently resident in an LRU slot, invalidate that LRU entry so
-        // `slot_map_host[cold_eid]` maps uniquely to `hot_slot`.
-        let cur_cold_slot = layer.slot_map_host[cold_eid];
-        if cur_cold_slot >= layer.n_hot as i32 {
-            let lru_idx = (cur_cold_slot as usize) - layer.n_hot;
-            if lru_idx < layer.n_lru && layer.lru_owner_eid[lru_idx] == cold_eid as i32 {
-                layer.lru_owner_eid[lru_idx] = -1;
-                layer.lru_last_tick[lru_idx] = 0;
+        let d2h_bounce_off = EXL3_H2D_RING_SLOTS * self.max_slab_bytes;
+        let h2d = self.h2d_stream.raw();
+        let mut started = 0usize;
+        for &(local_layer, hot_slot, cold_idx) in swaps.iter().take(EXL3_STRATA_BATCH) {
+            let layer = &self.layers[local_layer];
+            if hot_slot >= layer.n_hot || cold_idx >= layer.n_cold {
+                continue;
             }
+            let hot_eid = layer.hot_expert_ids[hot_slot];
+            let cold_eid = layer.cold_expert_ids[cold_idx];
+            if hot_eid == cold_eid {
+                continue;
+            }
+            if started == 0 {
+                ops_mem::event_record(&self.ev_strata_compute_done, stream)?;
+                ops_mem::stream_wait_event(h2d, &self.ev_strata_compute_done)?;
+            }
+            let slab_bytes = layer.layout.slab_bytes;
+            let host_off = started * self.max_slab_bytes;
+            let d2h_xfer = Exl3SlabTransferArgs {
+                host_slab: HostMutPtr::from_mut_slice(
+                    &mut self.h_swap_d2h.as_mut_slice()[host_off..host_off + slab_bytes],
+                ),
+                host_pin_bounce: None,
+                gpu_bounce: DeviceMutPtr::from_buf_offset(&self.d_gpu_bounce, d2h_bounce_off),
+                bank: layer.gpu.mut_ptrs(),
+                sizes: layer.gpu.sizes(),
+                slot: hot_slot as i32,
+            }
+            .to_desc();
+            ops_exl3::pack_slab_d2h(&d2h_xfer, h2d)?;
+            self.pending_strata_swaps.push(PendingStrataSwap {
+                local_layer,
+                hot_slot,
+                cold_idx,
+                hot_eid,
+                cold_eid,
+            });
+            started += 1;
+        }
+        if started > 0 {
+            ops_mem::event_record(&self.ev_strata_d2h_done, h2d)?;
+        }
+        Ok(started)
+    }
+
+    /// Phase 2 of Pipelined Zero-Sync Async Strata: polls `ev_strata_d2h_done` (non-blocking);
+    /// once ready, commits all batched swaps via `h_swap_h2d` + bounce slot `EXL3_H2D_RING_SLOTS + 1`
+    /// on `stream` with ZERO `stream_sync`, leaving `h_swap_d2h` immediately free for the next batch.
+    fn poll_complete_strata_swaps(&mut self, stream: OnecatStream) -> Result<usize> {
+        if self.doorbell_armed {
+            return Ok(0);
+        }
+        if self.strata_h2d_pending {
+            if !self.ev_strata_h2d_done.is_ready()? {
+                return Ok(0);
+            }
+            self.strata_h2d_pending = false;
+        }
+        if self.pending_strata_swaps.is_empty() || !self.ev_strata_d2h_done.is_ready()? {
+            return Ok(0);
         }
 
-        let slab_bytes = layer.layout.slab_bytes;
-        let bank_mut = layer.gpu.mut_ptrs();
-        let bank_sizes = layer.gpu.sizes();
+        let h2d_bounce_off = (EXL3_H2D_RING_SLOTS + 1) * self.max_slab_bytes;
+        let count = self.pending_strata_swaps.len();
+        let mut committed = 0usize;
+        for k in 0..count {
+            let p = self.pending_strata_swaps[k];
+            let layer = &mut self.layers[p.local_layer];
+            if p.hot_slot >= layer.n_hot
+                || p.cold_idx >= layer.n_cold
+                || layer.hot_expert_ids[p.hot_slot] != p.hot_eid
+                || layer.cold_expert_ids[p.cold_idx] != p.cold_eid
+            {
+                continue;
+            }
+            let cur_cold_slot = layer.slot_map_host[p.cold_eid];
+            if cur_cold_slot >= layer.n_hot as i32 {
+                let lru_idx = (cur_cold_slot as usize) - layer.n_hot;
+                if lru_idx < layer.n_lru && layer.lru_owner_eid[lru_idx] == p.cold_eid as i32 {
+                    layer.lru_owner_eid[lru_idx] = -1;
+                    layer.lru_last_tick[lru_idx] = 0;
+                }
+            }
 
-        // 1. Pack evicted Hot VRAM slot -> pinned `h_swap_d2h` via `d_gpu_bounce[0]`.
-        //    No intermediate `stream_sync` needed before step 2: both run in order on `stream`
-        //    and touch disjoint host buffers (`h_swap_d2h` vs `cold_slabs`/`h_pin_bounce`).
-        let d2h_xfer = Exl3SlabTransferArgs {
-            host_slab: HostMutPtr::from_mut_slice(
-                &mut self.h_swap_d2h.as_mut_slice()[..slab_bytes],
-            ),
-            host_pin_bounce: None,
-            gpu_bounce: DeviceMutPtr::from_buf(&self.d_gpu_bounce),
-            bank: bank_mut,
-            sizes: bank_sizes,
-            slot: hot_slot as i32,
+            let slab_bytes = layer.layout.slab_bytes;
+            let off = p.cold_idx * slab_bytes;
+            let host_off = k * self.max_slab_bytes;
+            self.h_swap_h2d.as_mut_slice()[host_off..host_off + slab_bytes]
+                .copy_from_slice(&layer.cold_slabs.as_slice()[off..off + slab_bytes]);
+            layer.cold_slabs.as_mut_slice()[off..off + slab_bytes]
+                .copy_from_slice(&self.h_swap_d2h.as_slice()[host_off..host_off + slab_bytes]);
+
+            let h2d_xfer = Exl3SlabTransferArgs {
+                host_slab: HostMutPtr::from_mut_slice(
+                    &mut self.h_swap_h2d.as_mut_slice()[host_off..host_off + slab_bytes],
+                ),
+                host_pin_bounce: None,
+                gpu_bounce: DeviceMutPtr::from_buf_offset(&self.d_gpu_bounce, h2d_bounce_off),
+                bank: layer.gpu.mut_ptrs(),
+                sizes: layer.gpu.sizes(),
+                slot: p.hot_slot as i32,
+            }
+            .to_desc();
+            ops_exl3::stage_slab_h2d(&h2d_xfer, stream)?;
+
+            layer.hot_expert_ids[p.hot_slot] = p.cold_eid;
+            layer.cold_expert_ids[p.cold_idx] = p.hot_eid;
+            layer.slot_map_host[p.cold_eid] = p.hot_slot as i32;
+            layer.slot_map_host[p.hot_eid] = -((p.cold_idx as i32) + 1);
+            layer.last_swap_round = self.strata_round;
+            self.upload_slot_map(p.local_layer, stream)?;
+            committed += 1;
         }
-        .to_desc();
-        ops_exl3::pack_slab_d2h(&d2h_xfer, stream)?;
-
-        // 2. Stage promoted Cold RAM slab -> Hot VRAM `hot_slot` via `d_gpu_bounce[0]`.
-        let off = cold_idx * slab_bytes;
-        let is_pinned = layer.cold_slabs.is_pinned();
-        let pin_bounce = if is_pinned {
-            None
-        } else {
-            Some(HostMutPtr::from_mut_slice(
-                &mut self.h_pin_bounce.as_mut_slice()[..slab_bytes],
-            ))
-        };
-        let h2d_xfer = Exl3SlabTransferArgs {
-            host_slab: HostMutPtr::from_mut_slice(
-                &mut layer.cold_slabs.as_mut_slice()[off..off + slab_bytes],
-            ),
-            host_pin_bounce: pin_bounce,
-            gpu_bounce: DeviceMutPtr::from_buf(&self.d_gpu_bounce),
-            bank: bank_mut,
-            sizes: bank_sizes,
-            slot: hot_slot as i32,
+        self.pending_strata_swaps.clear();
+        if committed > 0 {
+            ops_mem::event_record(&self.ev_strata_h2d_done, stream)?;
+            self.strata_h2d_pending = true;
+            self.total_strata_swaps = self.total_strata_swaps.saturating_add(committed as u64);
         }
-        .to_desc();
-        ops_exl3::stage_slab_h2d(&h2d_xfer, stream)?;
-        ops_mem::stream_sync(stream)?;
-
-        // 3. Overwrite Cold RAM slot in-place with evicted Hot slab (CPU pool reads same address).
-        layer.cold_slabs.as_mut_slice()[off..off + slab_bytes]
-            .copy_from_slice(&self.h_swap_d2h.as_slice()[..slab_bytes]);
-
-        // 4. Update bidirectional slot tables and upload `d_slot_map`.
-        layer.hot_expert_ids[hot_slot] = cold_eid;
-        layer.cold_expert_ids[cold_idx] = hot_eid;
-        layer.slot_map_host[cold_eid] = hot_slot as i32;
-        layer.slot_map_host[hot_eid] = -((cold_idx as i32) + 1);
-        layer
-            .d_slot_map
-            .copy_from_host_slice(&layer.slot_map_host, stream)?;
-        ops_mem::stream_sync(stream)?;
-        self.total_strata_swaps = self.total_strata_swaps.saturating_add(1);
-        Ok(true)
+        Ok(committed)
     }
 
     /// Records per-layer prefill routing heat into Strata EMA without blocking prefill TTFT.
@@ -363,11 +471,10 @@ impl Exl3TieredBank {
     }
 
     /// Updates Strata EMA heat & rolling hit-rate during Dual-Lane decode (`4 <= n <= 24`,
-    /// e.g. DSpark K=3..5 verify and C=4..8 decode) so Strata adapts without Doorbell active.
+    /// e.g. DSpark K=3..5 verify and C=4..8 decode) directly from `h_topk_ids` (zero allocs).
     pub(super) fn record_dual_lane_hits(
         &mut self,
         local_layer: usize,
-        route_eids: &[i32],
         n_hot_routes: usize,
         n_total_routes: usize,
     ) {
@@ -378,11 +485,12 @@ impl Exl3TieredBank {
             let ratio = (n_hot_routes as f32) / (n_total_routes as f32);
             self.hit_ema = self.hit_ema * 0.992 + ratio * 0.008;
         }
+        let ids = &self.h_topk_ids.as_slice()[..n_total_routes];
         let layer = &mut self.layers[local_layer];
         for v in &mut layer.ema_hits {
             *v *= EXL3_STRATA_EMA_DECAY;
         }
-        for &eid in route_eids {
+        for &eid in ids {
             if eid >= 0 && (eid as usize) < layer.ema_hits.len() {
                 layer.ema_hits[eid as usize] += 1.0;
             }
@@ -390,14 +498,8 @@ impl Exl3TieredBank {
     }
 
     /// Stages one Dual-Lane cold expert `(eid, cidx)` asynchronously on `h2d_stream` using ring
-    /// buffer slot `ring_slot` (`0..EXL3_H2D_RING_SLOTS`):
-    /// - Prefers a free or non-active LRU slot (`n_hot..n_hot+n_lru`, never evicting an LRU slot
-    ///   with `lru_last_tick == current_tick` that `hot_slots` is reading on `stream`!).
-    /// - Falls back to `ovf_gpu` slot `ring_slot` (encoded as `-(ring_slot + 1)`) if all LRU
-    ///   slots are busy in the current step.
-    ///
-    /// Returns `(gpu_slot_id, updated_slot_map)` where `gpu_slot_id >= 0` is an LRU slot and
-    /// `gpu_slot_id < 0` is an overflow slot.
+    /// slot `ring_slot`: prefers a non-active LRU slot (`lru_last_tick != current_tick`), falling
+    /// back to transient `ovf_gpu[ring_slot]` (returned as `-(ring_slot + 1)`).
     pub(super) fn stage_dual_lane_cold_async(
         &mut self,
         local_layer: usize,
@@ -409,75 +511,68 @@ impl Exl3TieredBank {
         debug_assert!(ring_slot < EXL3_H2D_RING_SLOTS);
         let h2d = self.h2d_stream.raw();
         let ring_off = ring_slot * self.max_slab_bytes;
-        let layer = &mut self.layers[local_layer];
-        let slab_bytes = layer.layout.slab_bytes;
-        let off = cidx * slab_bytes;
-        let is_pinned = layer.cold_slabs.is_pinned();
-        let pin_bounce = if is_pinned {
-            None
-        } else {
-            Some(HostMutPtr::from_mut_slice(
-                &mut self.h_pin_bounce.as_mut_slice()[ring_off..ring_off + slab_bytes],
-            ))
-        };
-
-        if let Some(lru_idx) = layer.pick_lru_victim(current_tick) {
+        let lru_victim = self.layers[local_layer].pick_lru_victim(current_tick);
+        let (bank_mut, target_slot, ret_id, updated_map) = if let Some(lru_idx) = lru_victim {
+            let layer = &mut self.layers[local_layer];
             let gpu_slot = layer.n_hot + lru_idx;
             let prev_eid = layer.lru_owner_eid[lru_idx];
-            if prev_eid >= 0 {
-                let prev_u = prev_eid as usize;
-                if let Some(prev_cidx) = layer.cold_expert_ids.iter().position(|&id| id == prev_u) {
-                    layer.slot_map_host[prev_u] = -((prev_cidx as i32) + 1);
-                }
+            if prev_eid >= 0
+                && let Some(pc) = layer
+                    .cold_expert_ids
+                    .iter()
+                    .position(|&id| id == prev_eid as usize)
+            {
+                layer.slot_map_host[prev_eid as usize] = -((pc as i32) + 1);
             }
-            let bank_mut = layer.gpu.mut_ptrs();
-            let bank_sizes = layer.gpu.sizes();
-            let slab_slice = &mut layer.cold_slabs.as_mut_slice()[off..off + slab_bytes];
-            let xfer = Exl3SlabTransferArgs {
-                host_slab: HostMutPtr::from_mut_slice(slab_slice),
-                host_pin_bounce: pin_bounce,
-                gpu_bounce: DeviceMutPtr::from_buf_offset(&self.d_gpu_bounce, ring_off),
-                bank: bank_mut,
-                sizes: bank_sizes,
-                slot: gpu_slot as i32,
-            }
-            .to_desc();
-            ops_exl3::stage_slab_h2d(&xfer, h2d)?;
-            ops_mem::event_record(&self.ev_h2d_ring[ring_slot], h2d)?;
-
             layer.lru_owner_eid[lru_idx] = eid as i32;
             layer.lru_last_tick[lru_idx] = current_tick;
             layer.slot_map_host[eid] = gpu_slot as i32;
-            return Ok((gpu_slot as i32, true));
-        }
-
-        // Fallback: stage into transient `ovf_gpu` slot `ring_slot` (negative slot ID).
-        let ovf = self
-            .ovf_gpu
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("EXL3 overflow bank missing"))?;
-        let bank_sizes = layer.gpu.sizes();
-        let slab_slice = &mut layer.cold_slabs.as_mut_slice()[off..off + slab_bytes];
+            (layer.gpu.mut_ptrs(), gpu_slot as i32, gpu_slot as i32, true)
+        } else {
+            let ovf = self
+                .ovf_gpu
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("EXL3 overflow bank missing"))?;
+            (
+                ovf.mut_ptrs(),
+                ring_slot as i32,
+                -((ring_slot as i32) + 1),
+                false,
+            )
+        };
+        let layer = &mut self.layers[local_layer];
+        let slab_bytes = layer.layout.slab_bytes;
+        let off = cidx * slab_bytes;
+        let pin_bounce = (!layer.cold_slabs.is_pinned()).then(|| {
+            HostMutPtr::from_mut_slice(
+                &mut self.h_pin_bounce.as_mut_slice()[ring_off..ring_off + slab_bytes],
+            )
+        });
         let xfer = Exl3SlabTransferArgs {
-            host_slab: HostMutPtr::from_mut_slice(slab_slice),
+            host_slab: HostMutPtr::from_mut_slice(
+                &mut layer.cold_slabs.as_mut_slice()[off..off + slab_bytes],
+            ),
             host_pin_bounce: pin_bounce,
             gpu_bounce: DeviceMutPtr::from_buf_offset(&self.d_gpu_bounce, ring_off),
-            bank: ovf.mut_ptrs(),
-            sizes: bank_sizes,
-            slot: ring_slot as i32,
+            bank: bank_mut,
+            sizes: layer.gpu.sizes(),
+            slot: target_slot,
         }
         .to_desc();
         ops_exl3::stage_slab_h2d(&xfer, h2d)?;
         ops_mem::event_record(&self.ev_h2d_ring[ring_slot], h2d)?;
-        Ok((-((ring_slot as i32) + 1), false))
+        Ok((ret_id, updated_map))
     }
 
-    /// Drains the GPU-Doorbell seen ring (strictly when disarmed!) and applies self-throttling
-    /// Strata Hot<->Cold VRAM swaps (plus LRU fallback promotions).
+    /// Drains the GPU-Doorbell seen ring (strictly when disarmed!) and advances zero-sync
+    /// 2-phase async Strata Hot<->Cold VRAM swaps (plus zero-sync LRU fallback promotions).
     pub(super) fn drain_strata_and_promote(&mut self, stream: OnecatStream) -> Result<()> {
         if self.doorbell_armed {
             return Ok(());
         }
+        // Complete any ready Phase-1 D2H batch without blocking `stream` or CPU.
+        let _ = self.poll_complete_strata_swaps(stream)?;
+
         let st = self.doorbell.poll_status()?;
         if st.fault != 0 {
             warn!(
@@ -527,14 +622,22 @@ impl Exl3TieredBank {
             self.last_seen_round = st.seen_round_seq;
         }
 
-        if !self.strata_enabled || self.strata_round == self.last_strata_eval_round {
+        if !self.strata_enabled
+            || !self.pending_strata_swaps.is_empty()
+            || self.strata_round == self.last_strata_eval_round
+        {
             return Ok(());
         }
         self.last_strata_eval_round = self.strata_round;
 
         let cadence = resolve_strata_cadence(self.hit_ema);
-        let mut swaps: Vec<(f32, usize, usize, usize)> = Vec::new();
-        let mut lru_promos: Vec<(f32, usize, usize, usize)> = Vec::new();
+        let max_ops = cadence.max_swaps_per_step.min(EXL3_STRATA_BATCH);
+        let mut top_swaps: [(f32, usize, usize, usize); EXL3_STRATA_BATCH] =
+            [(f32::NEG_INFINITY, 0, 0, 0); EXL3_STRATA_BATCH];
+        let mut n_swaps = 0usize;
+        let mut top_lrus: [(f32, usize, usize, usize); EXL3_STRATA_BATCH] =
+            [(f32::NEG_INFINITY, 0, 0, 0); EXL3_STRATA_BATCH];
+        let mut n_lrus = 0usize;
         for (li, layer) in self.layers.iter().enumerate() {
             if layer.n_hot == 0
                 || layer.n_cold == 0
@@ -545,77 +648,89 @@ impl Exl3TieredBank {
             if let Some((hot_slot, cold_idx)) =
                 find_best_strata_swap(layer, cadence.ratio_thresh, cadence.min_cold_heat)
             {
-                let cold_eid = layer.cold_expert_ids[cold_idx];
-                let hot_eid = layer.hot_expert_ids[hot_slot];
-                let gain = layer.ema_hits[cold_eid] - layer.ema_hits[hot_eid];
-                swaps.push((gain, li, hot_slot, cold_idx));
+                let gain = layer.ema_hits[layer.cold_expert_ids[cold_idx]]
+                    - layer.ema_hits[layer.hot_expert_ids[hot_slot]];
+                insert_top_k(
+                    &mut top_swaps,
+                    &mut n_swaps,
+                    max_ops,
+                    (gain, li, hot_slot, cold_idx),
+                );
             } else if layer.n_lru > 0 {
-                let mut best_lru: Option<(f32, usize, usize)> = None;
+                let mut best_layer_lru: Option<(f32, usize, usize)> = None;
                 for (cidx, &eid) in layer.cold_expert_ids.iter().enumerate() {
                     if layer.slot_map_host[eid] < 0 {
                         let score = layer.ema_hits[eid];
-                        if score >= 1.5 && best_lru.is_none_or(|(bs, _, _)| score > bs) {
-                            best_lru = Some((score, eid, cidx));
+                        if score >= 1.5 && best_layer_lru.is_none_or(|(bs, _, _)| score > bs) {
+                            best_layer_lru = Some((score, eid, cidx));
                         }
                     }
                 }
-                if let Some((score, eid, cidx)) = best_lru {
-                    lru_promos.push((score, li, eid, cidx));
+                if let Some((score, eid, cidx)) = best_layer_lru {
+                    insert_top_k(&mut top_lrus, &mut n_lrus, max_ops, (score, li, eid, cidx));
                 }
             }
         }
-        swaps.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut did_swap = 0usize;
-        for (_, li, hot_slot, cold_idx) in swaps.into_iter().take(cadence.max_swaps_per_step) {
-            if self.swap_vram_cold_inplace(li, hot_slot, cold_idx, stream)? {
-                self.layers[li].last_swap_round = self.strata_round;
-                did_swap += 1;
-            }
+        let mut swap_args = [(0usize, 0usize, 0usize); EXL3_STRATA_BATCH];
+        for i in 0..n_swaps {
+            swap_args[i] = (top_swaps[i].1, top_swaps[i].2, top_swaps[i].3);
         }
-        if did_swap < cadence.max_swaps_per_step {
-            lru_promos.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let rem = cadence.max_swaps_per_step - did_swap;
-            for (_, li, eid, cidx) in lru_promos.into_iter().take(rem) {
-                let _ = self.promote_cold_into_lru(li, eid, cidx, stream)?;
-                self.layers[li].last_swap_round = self.strata_round;
-            }
+        let started = self.start_async_strata_batch(&swap_args[..n_swaps], stream)?;
+        let lru_budget = max_ops.saturating_sub(started);
+        for &(_, li, eid, cidx) in top_lrus[..n_lrus].iter().take(lru_budget) {
+            let _ = self.promote_cold_into_lru(li, eid, cidx, stream)?;
+            self.layers[li].last_swap_round = self.strata_round;
         }
         Ok(())
     }
 }
 
-/// Finds the highest-gain `(hot_slot, cold_idx)` swap pair in `layer` if the hottest cold
-/// expert beats the coldest hot VRAM slot by `ratio_thresh` and meets `min_cold_heat`.
+/// Inserts a scored candidate into a small fixed-size descending top-K buffer (zero heap allocs).
+fn insert_top_k<const K: usize>(
+    buf: &mut [(f32, usize, usize, usize); K],
+    len: &mut usize,
+    cap: usize,
+    item: (f32, usize, usize, usize),
+) {
+    let lim = cap.min(K);
+    if lim == 0 {
+        return;
+    }
+    let mut pos = *len;
+    if pos < lim {
+        *len += 1;
+    } else if item.0 <= buf[lim - 1].0 {
+        return;
+    } else {
+        pos = lim - 1;
+    }
+    while pos > 0 && item.0 > buf[pos - 1].0 {
+        buf[pos] = buf[pos - 1];
+        pos -= 1;
+    }
+    buf[pos] = item;
+}
+
+/// Finds the highest-gain `(hot_slot, cold_idx)` swap pair in `layer`.
 fn find_best_strata_swap(
     layer: &super::exl3_bank::Exl3LayerBank,
     ratio_thresh: f32,
     min_cold_heat: f32,
 ) -> Option<(usize, usize)> {
-    if layer.n_hot == 0 || layer.n_cold == 0 {
-        return None;
-    }
-    let mut best_cold: Option<(f32, usize)> = None;
-    for (cidx, &eid) in layer.cold_expert_ids.iter().enumerate() {
-        let h = layer.ema_hits[eid];
-        if h >= min_cold_heat && best_cold.is_none_or(|(bh, _)| h > bh) {
-            best_cold = Some((h, cidx));
-        }
-    }
-    let (cold_heat, cold_idx) = best_cold?;
-
-    let mut coldest_hot: Option<(f32, usize)> = None;
-    for (hslot, &eid) in layer.hot_expert_ids.iter().enumerate() {
-        let h = layer.ema_hits[eid];
-        if coldest_hot.is_none_or(|(ch, _)| h < ch) {
-            coldest_hot = Some((h, hslot));
-        }
-    }
-    let (hot_heat, hot_slot) = coldest_hot?;
-    if cold_heat > hot_heat * ratio_thresh + 0.4 {
-        Some((hot_slot, cold_idx))
-    } else {
-        None
-    }
+    let (cold_idx, cold_heat) = layer
+        .cold_expert_ids
+        .iter()
+        .enumerate()
+        .map(|(i, &eid)| (i, layer.ema_hits[eid]))
+        .filter(|&(_, h)| h >= min_cold_heat)
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let (hot_slot, hot_heat) = layer
+        .hot_expert_ids
+        .iter()
+        .enumerate()
+        .map(|(i, &eid)| (i, layer.ema_hits[eid]))
+        .min_by(|a, b| a.1.total_cmp(&b.1))?;
+    (cold_heat > hot_heat * ratio_thresh + 0.4).then_some((hot_slot, cold_idx))
 }
 
 #[cfg(test)]
@@ -637,11 +752,15 @@ mod tests {
     #[test]
     fn build_decode_tiles_groups_up_to_four_routes_per_slot() {
         let slots = [5, 2, 5, 5, 5, 5, 2];
-        let (ts, tm, tr, max_m) = build_decode_tiles(&slots);
-        assert_eq!(ts, vec![2, 5, 5]);
-        assert_eq!(tm, vec![2, 4, 1]);
+        let mut pairs = Vec::new();
+        let mut ts = [0i32; 8];
+        let mut tm = [0i32; 8];
+        let mut tr = [0i32; 32];
+        let (nt, max_m) = build_decode_tiles_into(&slots, &mut pairs, &mut ts, &mut tm, &mut tr);
+        assert_eq!(&ts[..nt], &[2, 5, 5]);
+        assert_eq!(&tm[..nt], &[2, 4, 1]);
         assert_eq!(max_m, 4);
-        assert_eq!(tr.len(), 12);
+        assert_eq!(nt * 4, 12);
     }
 
     #[test]
@@ -651,5 +770,16 @@ mod tests {
         assert_eq!(yoco_tail_start(2048, true, None), 0);
         assert_eq!(yoco_tail_start(2048, true, Some(&[100, 2047])), 0);
         assert_eq!(yoco_tail_start(2048, true, Some(&[1536, 2047])), 1536);
+    }
+
+    #[test]
+    fn insert_top_k_keeps_highest_scored_items_descending() {
+        let mut buf = [(f32::NEG_INFINITY, 0, 0, 0); 4];
+        let mut len = 0;
+        for (i, s) in [1.0, 5.0, 3.0, 9.0, 2.0, 7.0].into_iter().enumerate() {
+            insert_top_k(&mut buf, &mut len, 3, (s, i, 0, 0));
+        }
+        assert_eq!(len, 3);
+        assert_eq!([buf[0].0, buf[1].0, buf[2].0], [9.0, 7.0, 5.0]);
     }
 }

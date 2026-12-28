@@ -64,6 +64,10 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
                             void* recv_buf, size_t send_count,
                             OnecatDtype dtype, OnecatStream stream);
 
+OnecatStatus p2p_reduce_scatter(OnecatComm comm, const void* send_buf,
+                                void* recv_buf, size_t recv_count,
+                                OnecatDtype dtype, OnecatStream stream);
+
 OnecatStatus p2p_all_to_all(OnecatComm comm, const void* send_buf,
                             void* recv_buf, size_t slice_count,
                             OnecatDtype dtype, OnecatStream stream);

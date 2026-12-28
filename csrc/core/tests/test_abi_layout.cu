@@ -116,8 +116,8 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 186u) {
-    std::fprintf(stderr, "[FAIL] expected 186 guarded ABI structs, got %zu\n",
+  if (num_structs != 187u) {
+    std::fprintf(stderr, "[FAIL] expected 187 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }
@@ -175,6 +175,7 @@ int main() {
       "OnecatAudioConvTranspose1dDesc",
       "OnecatMoeExl3Had128Desc",
       "OnecatMoeExl3ReconstructDesc",
+      "OnecatMoeExl3ReconstructExpertDesc",
       "OnecatMoeExl3PrefillGatherDesc",
       "OnecatMoeExl3PrefillEpilogueDesc",
       "OnecatMoeExl3PrefillScatterDesc",
@@ -263,6 +264,7 @@ int main() {
   static_assert(sizeof(OnecatCommPushRmsNormF32Desc) > 0, "empty desc");
   static_assert(sizeof(OnecatMoeExl3Had128Desc) > 0, "empty desc");
   static_assert(sizeof(OnecatMoeExl3ReconstructDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMoeExl3ReconstructExpertDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatMoeExl3PrefillGatherDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatMoeExl3PrefillEpilogueDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatMoeExl3PrefillScatterDesc) > 0, "empty desc");

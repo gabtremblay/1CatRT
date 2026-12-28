@@ -12,10 +12,10 @@ use onecat_ops::moe_exl3::{
     Exl3LayerGeometry,
 };
 use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, Event, HostPtr, OnecatStream, PinnedBuf, Session,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, HostPtr, OnecatStream, PinnedBuf, Session,
     Stream, device_query,
 };
-use onecat_weights::{Exl3SlabLayout, compute_exl3_global_tier_plan, h128_tp_bounds};
+use onecat_weights::{Exl3SlabLayout, h128_tp_bounds};
 use tracing::info;
 
 use super::types::DSV41_SWIGLU_LIMIT;
@@ -23,13 +23,13 @@ use super::types::DSV41_SWIGLU_LIMIT;
 pub(super) const EXL3_LRU_SLOTS: usize = 9;
 pub(super) const EXL3_OVF_SLOTS: usize = 9;
 pub(super) const EXL3_H2D_RING_SLOTS: usize = 9;
+pub(super) const EXL3_STRATA_BATCH: usize = 4;
 pub(super) const EXL3_DOORBELL_DEFAULT_MAX_TOKENS: i32 = 3;
 pub(super) const EXL3_DUAL_LANE_MAX_TOKENS: i32 = 24;
 pub(super) const EXL3_PREFILL_CHUNK_ROWS: usize = 512;
 pub(super) const EXL3_YOCO_TAIL_ROWS: usize = 512;
 pub(super) const EXL3_DOORBELL_SPIN_US: i64 = 2500;
 pub(super) const EXL3_DOORBELL_TIMEOUT_MS: i32 = 4000;
-const EXL3_DEFAULT_PIN_GB: f64 = 16.5;
 
 /// Computes Zen 4 core affinity `(num_threads, decode_threads, cpu_ids)` for `rank`.
 pub(super) fn resolve_zen4_cpu_pinning(
@@ -121,25 +121,49 @@ impl Exl3HostSlabs {
     }
 }
 
+pub(super) struct Exl3SlotPtrs {
+    pub(super) w1_tr: DevicePtr,
+    pub(super) w3_tr: DevicePtr,
+    pub(super) w2_tr: DevicePtr,
+    pub(super) w13_suh: DevicePtr,
+    pub(super) w13_svh: DevicePtr,
+    pub(super) w2_suh: DevicePtr,
+    pub(super) w2_svh: DevicePtr,
+}
+
+/// Single contiguous 256B-aligned GPU allocation holding all 6 EXL3 tensor arrays for `n_slots`
+/// experts. Packing all 6 arrays into one `DeviceBuffer` cuts 240 CUDA allocations to 40 and
+/// eliminates ~160–200 MiB/GPU of small-buffer rounding fragmentation.
 pub(super) struct Exl3GpuSlotBank {
-    pub(super) w13_trellis: DeviceBuffer,
-    pub(super) w2_trellis: DeviceBuffer,
-    pub(super) w13_suh: DeviceBuffer,
-    pub(super) w13_svh: DeviceBuffer,
-    pub(super) w2_suh: DeviceBuffer,
-    pub(super) w2_svh: DeviceBuffer,
+    buf: DeviceBuffer,
+    offs: [usize; 6],
     pub(super) layout: Exl3SlabLayout,
 }
 
 impl Exl3GpuSlotBank {
+    #[inline]
+    pub(super) fn compute_offsets(layout: &Exl3SlabLayout, n_slots: usize) -> ([usize; 6], usize) {
+        let align256 = |x: usize| (x + 255) & !255;
+        let off0 = 0usize;
+        let off1 = align256(off0 + n_slots * layout.b0);
+        let off2 = align256(off1 + n_slots * layout.b1);
+        let off3 = align256(off2 + n_slots * layout.b2);
+        let off4 = align256(off3 + n_slots * layout.b3);
+        let off5 = align256(off4 + n_slots * layout.b4);
+        let total = align256(off5 + n_slots * layout.b5).max(256);
+        ([off0, off1, off2, off3, off4, off5], total)
+    }
+
+    #[inline]
+    pub(super) fn total_bytes(layout: &Exl3SlabLayout, n_slots: usize) -> usize {
+        Self::compute_offsets(layout, n_slots).1
+    }
+
     pub(super) fn alloc(sess: &Session, layout: Exl3SlabLayout, n_slots: usize) -> Result<Self> {
+        let (offs, total) = Self::compute_offsets(&layout, n_slots);
         Ok(Self {
-            w13_trellis: sess.alloc_buffer(n_slots * layout.b0)?,
-            w2_trellis: sess.alloc_buffer(n_slots * layout.b1)?,
-            w13_suh: sess.alloc_buffer(n_slots * layout.b2)?,
-            w13_svh: sess.alloc_buffer(n_slots * layout.b3)?,
-            w2_suh: sess.alloc_buffer(n_slots * layout.b4)?,
-            w2_svh: sess.alloc_buffer(n_slots * layout.b5)?,
+            buf: sess.alloc_buffer(total)?,
+            offs,
             layout,
         })
     }
@@ -147,24 +171,39 @@ impl Exl3GpuSlotBank {
     #[inline]
     pub(super) fn ptrs(&self) -> Exl3BankPtrs {
         Exl3BankPtrs {
-            w13_trellis: DevicePtr::from_buf(&self.w13_trellis),
-            w13_suh_fp16: DevicePtr::from_buf(&self.w13_suh),
-            w13_svh_fp16: DevicePtr::from_buf(&self.w13_svh),
-            w2_trellis: DevicePtr::from_buf(&self.w2_trellis),
-            w2_suh_fp16: DevicePtr::from_buf(&self.w2_suh),
-            w2_svh_fp16: DevicePtr::from_buf(&self.w2_svh),
+            w13_trellis: DevicePtr::from_buf_offset(&self.buf, self.offs[0]),
+            w13_suh_fp16: DevicePtr::from_buf_offset(&self.buf, self.offs[2]),
+            w13_svh_fp16: DevicePtr::from_buf_offset(&self.buf, self.offs[3]),
+            w2_trellis: DevicePtr::from_buf_offset(&self.buf, self.offs[1]),
+            w2_suh_fp16: DevicePtr::from_buf_offset(&self.buf, self.offs[4]),
+            w2_svh_fp16: DevicePtr::from_buf_offset(&self.buf, self.offs[5]),
         }
     }
 
     #[inline]
     pub(super) fn mut_ptrs(&self) -> Exl3BankMutPtrs {
         Exl3BankMutPtrs {
-            w13_trellis: DeviceMutPtr::from_buf(&self.w13_trellis),
-            w2_trellis: DeviceMutPtr::from_buf(&self.w2_trellis),
-            w13_suh: DeviceMutPtr::from_buf(&self.w13_suh),
-            w13_svh: DeviceMutPtr::from_buf(&self.w13_svh),
-            w2_suh: DeviceMutPtr::from_buf(&self.w2_suh),
-            w2_svh: DeviceMutPtr::from_buf(&self.w2_svh),
+            w13_trellis: DeviceMutPtr::from_buf_offset(&self.buf, self.offs[0]),
+            w2_trellis: DeviceMutPtr::from_buf_offset(&self.buf, self.offs[1]),
+            w13_suh: DeviceMutPtr::from_buf_offset(&self.buf, self.offs[2]),
+            w13_svh: DeviceMutPtr::from_buf_offset(&self.buf, self.offs[3]),
+            w2_suh: DeviceMutPtr::from_buf_offset(&self.buf, self.offs[4]),
+            w2_svh: DeviceMutPtr::from_buf_offset(&self.buf, self.offs[5]),
+        }
+    }
+
+    #[inline]
+    pub(super) fn slot_ptrs(&self, slot: usize) -> Exl3SlotPtrs {
+        let l = &self.layout;
+        let w13_off = self.offs[0] + slot * l.b0;
+        Exl3SlotPtrs {
+            w1_tr: DevicePtr::from_buf_offset(&self.buf, w13_off),
+            w3_tr: DevicePtr::from_buf_offset(&self.buf, w13_off + l.b0 / 2),
+            w2_tr: DevicePtr::from_buf_offset(&self.buf, self.offs[1] + slot * l.b1),
+            w13_suh: DevicePtr::from_buf_offset(&self.buf, self.offs[2] + slot * l.b2),
+            w13_svh: DevicePtr::from_buf_offset(&self.buf, self.offs[3] + slot * l.b3),
+            w2_suh: DevicePtr::from_buf_offset(&self.buf, self.offs[4] + slot * l.b4),
+            w2_svh: DevicePtr::from_buf_offset(&self.buf, self.offs[5] + slot * l.b5),
         }
     }
 
@@ -189,7 +228,6 @@ pub(super) struct Exl3LayerBank {
     pub(super) n_lru: usize,
     pub(super) n_cold: usize,
     pub(super) gpu: Exl3GpuSlotBank,
-    pub(super) d_slot_map: DeviceBuffer,
     pub(super) slot_map_host: Vec<i32>,
     pub(super) lru_owner_eid: Vec<i32>,
     pub(super) lru_last_tick: Vec<u64>,
@@ -245,15 +283,25 @@ pub(super) struct Exl3TieredBank {
     pub(super) rank: usize,
     pub(super) max_slab_bytes: usize,
     pub(super) layers: Vec<Exl3LayerBank>,
+    pub(super) d_slot_maps: DeviceBuffer,
+    pub(super) slot_map_stride_bytes: usize,
     pub(super) ovf_gpu: Option<Exl3GpuSlotBank>,
     pub(super) d_gpu_bounce: DeviceBuffer,
     pub(super) h_pin_bounce: PinnedBuf<u8>,
     pub(super) h_swap_d2h: PinnedBuf<u8>,
+    pub(super) h_swap_h2d: PinnedBuf<u8>,
     pub(super) h2d_stream: Stream,
     pub(super) ev_h2d_ring: Vec<Event>,
     pub(super) ev_ovf_done: Vec<Event>,
     pub(super) ev_prefill_start: Event,
     pub(super) ev_x_d2h: Event,
+    pub(super) ev_strata_compute_done: Event,
+    pub(super) ev_strata_d2h_done: Event,
+    pub(super) ev_strata_h2d_done: Event,
+    pub(super) strata_h2d_pending: bool,
+    pub(super) pending_strata_swaps: Vec<super::exl3_strata::PendingStrataSwap>,
+    pub(super) dl_scratch: super::exl3_strata::DualLaneScratch,
+    pub(super) tile_pairs: Vec<(i32, i32)>,
     pub(super) doorbell_max_tokens: i32,
     pub(super) doorbell_armed: bool,
     pub(super) last_seen_round: u32,
@@ -264,6 +312,8 @@ pub(super) struct Exl3TieredBank {
     pub(super) strata_enabled: bool,
     pub(super) total_strata_swaps: u64,
     pub(super) prefill_cpu_frac: f32,
+    pub(super) prefill_cpu_max_n: usize,
+    pub(super) prefill_cpu_max_m: usize,
 
     // Reusable GPU decode/doorbell scratch
     pub(super) d_ws_x_rot: DeviceBuffer,
@@ -302,9 +352,24 @@ pub(super) struct Exl3TieredBank {
 }
 
 impl Exl3TieredBank {
+    #[inline]
+    pub(super) fn slot_map_ptr(&self, local_layer: usize) -> DevicePtr {
+        DevicePtr::from_buf_offset(&self.d_slot_maps, local_layer * self.slot_map_stride_bytes)
+    }
+
+    #[inline]
+    pub(super) fn upload_slot_map(&self, local_layer: usize, stream: OnecatStream) -> Result<()> {
+        let dst = DeviceMutPtr::from_buf_offset(
+            &self.d_slot_maps,
+            local_layer * self.slot_map_stride_bytes,
+        );
+        ops_mem::memcpy_h2d_slice_async(dst, &self.layers[local_layer].slot_map_host, stream)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn load(
         sess: &Session,
+        tp_comm: Option<&Comm>,
         model_dir: &Path,
         rank: usize,
         tp_size: usize,
@@ -346,65 +411,37 @@ impl Exl3TieredBank {
             }
         }
         let num_suh_projs = if shared_suh { 1 } else { 2 };
+        let layouts: Vec<Exl3SlabLayout> = layer_k2
+            .iter()
+            .map(|&k2| Exl3SlabLayout::compute(k2, num_suh_projs, hidden_size, inter_local))
+            .collect::<Result<Vec<_>>>()?;
         let max_k2 = layer_k2.iter().copied().max().unwrap_or(6);
         let max_layout = Exl3SlabLayout::compute(max_k2, num_suh_projs, hidden_size, inter_local)?;
 
         let dev_info = device_query(sess.device_id())?;
-        let kv_reserve_gb: f64 = std::env::var("ONECAT_EXL3_KV_RESERVE_GB")
-            .ok()
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .unwrap_or(0.55);
-        // Default 16.5 GiB THP `cudaHostRegister` warm-cold pinned slabs per rank (covers all
-        // 21 YOCO encoder layers 0..20 on R0/1 with zero bounce memcpy during bulk prefill and
-        // Dual-Lane DMA). `cudaHostRegister` on V100 consumes ~128 MiB of GPU page-table state.
-        let pin_budget_gb: f64 = std::env::var("ONECAT_EXL3_PIN_GB")
-            .ok()
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .unwrap_or(EXL3_DEFAULT_PIN_GB)
-            .max(0.0);
-        let pin_budget_bytes = (pin_budget_gb * 1_073_741_824.0) as usize;
-        let pin_pt_reserve = if pin_budget_bytes > 0 {
-            128 * 1024 * 1024
-        } else {
-            0
-        };
-        let exact_lru: usize = layer_k2
-            .iter()
-            .map(|&k2| {
-                Exl3SlabLayout::compute(k2, num_suh_projs, hidden_size, inter_local)
-                    .map_or(max_layout.payload_bytes, |l| l.payload_bytes)
-                    * EXL3_LRU_SLOTS
-            })
-            .sum();
-        let lru_ovf_bytes = exact_lru
-            + EXL3_OVF_SLOTS * max_layout.payload_bytes
-            + EXL3_H2D_RING_SLOTS * max_layout.slab_bytes
-            + 64 * 1024 * 1024;
-        let auto_vram_budget = (dev_info.free_vram_bytes as usize)
-            .saturating_sub((kv_reserve_gb * 1_073_741_824.0) as usize)
-            .saturating_sub(extra_vram_reserve_bytes)
-            .saturating_sub(pin_pt_reserve)
-            .saturating_sub(lru_ovf_bytes);
-        let vram_budget_bytes = std::env::var("ONECAT_EXL3_VRAM_GB")
-            .ok()
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .map_or(auto_vram_budget, |gb| {
-                ((gb.max(0.5) * 1_073_741_824.0) as usize).min(auto_vram_budget)
-            });
-
+        let free_vram_before = dev_info.free_vram_bytes as usize;
         let freq_path = super::exl3_loader::resolve_exl3_freq_path(model_dir);
-
-        let plan = compute_exl3_global_tier_plan(
+        let solved = super::exl3_loader::solve_exl3_tier_plan_converged(
+            sess,
+            tp_comm,
+            tp_size,
             freq_path.as_deref(),
             &layer_ids,
             &layer_k2,
+            &layouts,
+            &max_layout,
             num_experts,
-            vram_budget_bytes,
-            pin_budget_bytes,
+            top_k,
             hidden_size,
             inter_local,
             num_suh_projs,
+            max_step_tokens,
+            free_vram_before,
+            extra_vram_reserve_bytes,
+            stream,
         )?;
+        let plan = solved.plan;
+        let pin_budget_bytes = solved.pin_budget_bytes;
 
         let n_cpus = std::thread::available_parallelism()
             .map(usize::from)
@@ -415,9 +452,10 @@ impl Exl3TieredBank {
         cpu_pool.attach_doorbell(Some(&doorbell), EXL3_DOORBELL_SPIN_US)?;
 
         let max_slab_bytes = max_layout.slab_bytes;
-        let d_gpu_bounce = sess.alloc_buffer(EXL3_H2D_RING_SLOTS * max_slab_bytes)?;
+        let d_gpu_bounce = sess.alloc_buffer((EXL3_H2D_RING_SLOTS + 2) * max_slab_bytes)?;
         let mut h_pin_bounce = PinnedBuf::<u8>::zeroed(EXL3_H2D_RING_SLOTS * max_slab_bytes)?;
-        let h_swap_d2h = PinnedBuf::<u8>::zeroed(max_slab_bytes)?;
+        let h_swap_d2h = PinnedBuf::<u8>::zeroed(EXL3_STRATA_BATCH * max_slab_bytes)?;
+        let h_swap_h2d = PinnedBuf::<u8>::zeroed(EXL3_STRATA_BATCH * max_slab_bytes)?;
         let h2d_stream = Stream::new(sess, false)?;
         let mut ev_h2d_ring = Vec::with_capacity(EXL3_H2D_RING_SLOTS);
         let mut ev_ovf_done = Vec::with_capacity(EXL3_H2D_RING_SLOTS);
@@ -427,13 +465,18 @@ impl Exl3TieredBank {
         }
         let ev_prefill_start = Event::new(sess, false)?;
         let ev_x_d2h = Event::new(sess, false)?;
+        let ev_strata_compute_done = Event::new(sess, false)?;
+        let ev_strata_d2h_done = Event::new(sess, false)?;
+        let ev_strata_h2d_done = Event::new(sess, false)?;
+        let slot_map_stride_bytes = (num_experts * 4).next_multiple_of(256);
+        let d_slot_maps = sess.alloc_buffer((n_local * slot_map_stride_bytes).max(256))?;
         let mut layers = Vec::with_capacity(n_local);
         let mut rem_pin_bytes = pin_budget_bytes;
         let mut scratch = Vec::with_capacity(4 * 1024 * 1024);
 
         for (li, &lid) in layer_ids.iter().enumerate() {
             let k2 = layer_k2[li];
-            let layout = Exl3SlabLayout::compute(k2, num_suh_projs, hidden_size, inter_local)?;
+            let layout = layouts[li];
             let hot_ids = &plan.hot_ids[li];
             let cold_ids = &plan.cold_ids[li];
             let n_hot = hot_ids.len();
@@ -478,8 +521,11 @@ impl Exl3TieredBank {
                 stream,
             )?;
 
-            let d_slot_map = sess.alloc_buffer(num_experts * 4)?;
-            d_slot_map.copy_from_host_slice(&slot_map_host, stream)?;
+            ops_mem::memcpy_h2d_slice_async(
+                DeviceMutPtr::from_buf_offset(&d_slot_maps, li * slot_map_stride_bytes),
+                &slot_map_host,
+                stream,
+            )?;
 
             let geom = Exl3LayerGeometry {
                 num_suh_projs: num_suh_projs as i32,
@@ -517,7 +563,6 @@ impl Exl3TieredBank {
                 n_lru,
                 n_cold,
                 gpu,
-                d_slot_map,
                 slot_map_host,
                 lru_owner_eid: vec![-1i32; n_lru],
                 lru_last_tick: vec![0u64; n_lru],
@@ -572,6 +617,7 @@ impl Exl3TieredBank {
         let h_cpu_out_fp32 = PinnedBuf::<f32>::zeroed(max_step_tokens * hidden_size)?;
 
         ops_mem::stream_sync(stream)?;
+        let free_vram_after = device_query(sess.device_id())?.free_vram_bytes as usize;
         let total_hot: usize = layers.iter().map(|l| l.n_hot).sum();
         let total_cold: usize = layers.iter().map(|l| l.n_cold).sum();
         let pinned_layers = layers.iter().filter(|l| l.cold_slabs.is_pinned()).count();
@@ -580,8 +626,13 @@ impl Exl3TieredBank {
             tp_size,
             inter_local,
             total_hot,
+            total_lru = solved.total_lru_slots,
             total_cold,
             pinned_layers,
+            pin_budget_gib = format_args!("{:.2}", pin_budget_bytes as f64 / 1_073_741_824.0),
+            kv_reserve_gb = format_args!("{:.2}", solved.kv_reserve_gb),
+            free_vram_before_mib = free_vram_before / (1024 * 1024),
+            free_vram_after_mib = free_vram_after / (1024 * 1024),
             vram_gib = format_args!("{:.2}", plan.used_vram_bytes as f64 / 1_073_741_824.0),
             cold_gib = format_args!("{:.2}", plan.total_cold_bytes as f64 / 1_073_741_824.0),
             hot_hit_pct = format_args!("{:.1}%", plan.hot_hit_ratio * 100.0),
@@ -597,15 +648,25 @@ impl Exl3TieredBank {
             rank,
             max_slab_bytes,
             layers,
+            d_slot_maps,
+            slot_map_stride_bytes,
             ovf_gpu,
             d_gpu_bounce,
             h_pin_bounce,
             h_swap_d2h,
+            h_swap_h2d,
             h2d_stream,
             ev_h2d_ring,
             ev_ovf_done,
             ev_prefill_start,
             ev_x_d2h,
+            ev_strata_compute_done,
+            ev_strata_d2h_done,
+            ev_strata_h2d_done,
+            strata_h2d_pending: false,
+            pending_strata_swaps: Vec::with_capacity(EXL3_STRATA_BATCH),
+            dl_scratch: super::exl3_strata::DualLaneScratch::with_capacity(max_routes),
+            tile_pairs: Vec::with_capacity(max_routes),
             doorbell_max_tokens: std::env::var("ONECAT_EXL3_DOORBELL_MAX_TOKENS")
                 .ok()
                 .and_then(|s| s.trim().parse::<i32>().ok())
@@ -622,6 +683,14 @@ impl Exl3TieredBank {
                 .is_none_or(|v| !matches!(v.trim(), "0" | "false" | "off")),
             total_strata_swaps: 0,
             prefill_cpu_frac: 0.48,
+            prefill_cpu_max_n: std::env::var("ONECAT_EXL3_PREFILL_CPU_MAX_N")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(4608),
+            prefill_cpu_max_m: std::env::var("ONECAT_EXL3_PREFILL_CPU_MAX_M")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(64),
             d_ws_x_rot,
             d_ws_partial,
             d_ws_inter_rot,
@@ -660,6 +729,12 @@ impl Exl3TieredBank {
             self.doorbell_armed = armed;
         }
         Ok(())
+    }
+}
+
+impl Drop for Exl3TieredBank {
+    fn drop(&mut self) {
+        let _ = ops_mem::stream_sync(self.h2d_stream.raw());
     }
 }
 

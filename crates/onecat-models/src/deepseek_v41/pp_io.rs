@@ -7,12 +7,109 @@ use onecat_ops::comm as ops_comm;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::tensor as ops_tensor;
-use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatPagedLatentInt8WriteDesc, OnecatStream};
+use onecat_ops::{
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatPagedLatentInt8WriteDesc, OnecatStream,
+    Session,
+};
 
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
-use super::types::{DSV41_CAND_TOPK_BLOCKS, PP_RING_SLOTS};
+use super::types::{DSV41_CAND_TOPK_BLOCKS, PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS};
+
+pub(super) struct PpIoBuffers {
+    pub(super) d_pp_recv: DeviceBuffer,
+    pub(super) d_pp_send: DeviceBuffer,
+    pub(super) d_pp_recv_ring: [DeviceBuffer; PP_RING_SLOTS],
+    pub(super) d_pp_send_ring: [DeviceBuffer; PP_RING_SLOTS],
+    pub(super) d_export_kv: DeviceBuffer,
+    pub(super) d_export_idx_k: DeviceBuffer,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn alloc_pp_io_buffers(
+    sess: &Session,
+    rank: usize,
+    pp_size: usize,
+    start_layer: usize,
+    end_layer: usize,
+    total_layers: usize,
+    max_step_tokens: usize,
+    hidden_size: usize,
+    hc_count: usize,
+    idx_topk: usize,
+    has_import_kv: bool,
+    import_topk: bool,
+    import_cand_blocks: bool,
+    has_export_kv: bool,
+    export_topk: bool,
+    export_cand_blocks: bool,
+    stream: OnecatStream,
+) -> Result<PpIoBuffers> {
+    let has_recv = start_layer > 0;
+    let has_send = end_layer < total_layers;
+    let recv_per_tok = DeepseekV41Rank::pp_bytes_per_token(
+        hidden_size,
+        hc_count,
+        has_import_kv,
+        import_topk,
+        idx_topk,
+        import_cand_blocks,
+    );
+    let send_per_tok = DeepseekV41Rank::pp_bytes_per_token(
+        hidden_size,
+        hc_count,
+        has_export_kv,
+        export_topk,
+        idx_topk,
+        export_cand_blocks,
+    );
+    let d_pp_recv = if has_recv && pp_size > 1 {
+        sess.alloc_zeroed(max_step_tokens * recv_per_tok, stream)?
+    } else {
+        sess.alloc_buffer(0)?
+    };
+    let d_pp_send = if has_send && pp_size > 1 {
+        sess.alloc_zeroed(max_step_tokens * send_per_tok, stream)?
+    } else {
+        sess.alloc_buffer(0)?
+    };
+    let async_pp_tokens = PP_ASYNC_MAX_TOKENS.min(max_step_tokens);
+    let d_pp_recv_ring = if has_recv && pp_size > 1 && rank == 0 {
+        [
+            sess.alloc_zeroed(async_pp_tokens * recv_per_tok, stream)?,
+            sess.alloc_zeroed(async_pp_tokens * recv_per_tok, stream)?,
+        ]
+    } else {
+        [sess.alloc_buffer(0)?, sess.alloc_buffer(0)?]
+    };
+    let d_pp_send_ring = if has_send && pp_size > 1 && rank == 0 {
+        [
+            sess.alloc_zeroed(async_pp_tokens * send_per_tok, stream)?,
+            sess.alloc_zeroed(async_pp_tokens * send_per_tok, stream)?,
+        ]
+    } else {
+        [sess.alloc_buffer(0)?, sess.alloc_buffer(0)?]
+    };
+    let d_export_kv = if has_export_kv {
+        sess.alloc_zeroed(max_step_tokens * 512 * 2, stream)?
+    } else {
+        sess.alloc_buffer(0)?
+    };
+    let d_export_idx_k = if has_export_kv {
+        sess.alloc_zeroed(max_step_tokens * 128 * 2, stream)?
+    } else {
+        sess.alloc_buffer(0)?
+    };
+    Ok(PpIoBuffers {
+        d_pp_recv,
+        d_pp_send,
+        d_pp_recv_ring,
+        d_pp_send_ring,
+        d_export_kv,
+        d_export_idx_k,
+    })
+}
 
 /// Fail-closed stage boundary validation so a mis-packed or mis-rebalanced PP stage fails
 /// immediately with an actionable message instead of producing a corrupted PP ring topology.
