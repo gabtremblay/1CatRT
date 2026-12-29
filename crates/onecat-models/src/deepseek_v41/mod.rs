@@ -27,6 +27,7 @@ mod exl3_bank;
 mod exl3_loader;
 mod exl3_moe;
 mod exl3_prefill;
+mod exl3_prefill_cpu;
 mod exl3_strata;
 mod forward;
 mod hc_sp;

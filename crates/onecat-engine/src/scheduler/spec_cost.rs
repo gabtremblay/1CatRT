@@ -20,21 +20,21 @@ const MAX_PRICE_UPDATE_SAMPLES: usize = 24;
 /// has been established for a `(shape, k)` cell.
 const SPIKE_REJECT_RATIO: f64 = 1.75;
 
+pub(super) const DEFAULT_DETERMINISTIC_SLOPES: [f64; 5] = [0.055, 0.075, 0.105, 0.155, 0.200];
+
 /// Monotonic roofline relative round cost `cost(rows, k) / cost(rows, 1)` for deterministic
 /// greedy dynamic-K selection (RSI-0078).
-///
-/// Captures the SM70 memory-bandwidth-to-compute transition: at `rows == 1` weight reads dominate
-/// (~5.5% per extra verify token), rising smoothly to compute-bound GEMMs at `rows >= 8`
-/// (~15.5–20% per extra token, matching measured V100 Qwen4 ratios `1.00 : 1.37 : 1.92` for
-/// `k = 1, 3, 7`). Pure function of `(rows, k)` — completely immune to wall-clock jitter,
-/// host PLE page faults, and cross-request mutable probe state.
-pub(super) fn deterministic_relative_cost(rows: usize, k: usize) -> f64 {
+pub(super) fn deterministic_relative_cost_with_slopes(
+    rows: usize,
+    k: usize,
+    slopes: &[f64; 5],
+) -> f64 {
     let slope = match rows {
-        0..=1 => 0.055,
-        2 => 0.075,
-        3..=4 => 0.105,
-        5..=8 => 0.155,
-        _ => 0.200,
+        0..=1 => slopes[0],
+        2 => slopes[1],
+        3..=4 => slopes[2],
+        5..=8 => slopes[3],
+        _ => slopes[4],
     };
     1.0 + slope * k.saturating_sub(1) as f64
 }
@@ -67,9 +67,14 @@ pub(super) struct RoundCosts {
     pub(super) overrides: u64,
     samples: [u64; MAX_K],
     cells: HashMap<Shape, [Price; MAX_K + 1]>,
+    deterministic_slopes: Option<[f64; 5]>,
 }
 
 impl RoundCosts {
+    #[inline]
+    pub(super) fn set_deterministic_slopes(&mut self, slopes: Option<[f64; 5]>) {
+        self.deterministic_slopes = slopes;
+    }
     pub(super) fn observe(&mut self, shape: Shape, k: usize, seconds: f64) {
         if !(1..=MAX_K).contains(&k) || !seconds.is_finite() || seconds <= 0.0 {
             return;
@@ -103,11 +108,12 @@ impl RoundCosts {
     /// Depends solely on `(rows, fallback, candidates, expected)` — never mutates or reads
     /// wall-clock timing state, ensuring identical serial greedy replays select identical `K`
     /// on every round under both cold PLE page faults and zero-fault steady execution (RSI-0078).
-    pub(super) fn choose_deterministic(
+    pub(super) fn choose_deterministic_with_slopes(
         rows: usize,
         fallback: usize,
         candidates: &[usize],
         expected: &[f64; MAX_K + 1],
+        slopes: &[f64; 5],
     ) -> usize {
         let Some(&full) = candidates.first() else {
             return fallback;
@@ -120,20 +126,51 @@ impl RoundCosts {
         } else {
             full
         };
-        let fallback_score = expected[fallback] / deterministic_relative_cost(rows, fallback);
+        let fallback_score =
+            expected[fallback] / deterministic_relative_cost_with_slopes(rows, fallback, slopes);
         let mut winner = fallback;
         let mut best = fallback_score;
         for &k in candidates {
             if !(1..=MAX_K).contains(&k) || k == fallback {
                 continue;
             }
-            let score = expected[k] / deterministic_relative_cost(rows, k);
+            let score = expected[k] / deterministic_relative_cost_with_slopes(rows, k, slopes);
             if score > fallback_score * 1.05 && score > best {
                 winner = k;
                 best = score;
             }
         }
         winner
+    }
+
+    #[cfg(test)]
+    pub(super) fn choose_deterministic(
+        rows: usize,
+        fallback: usize,
+        candidates: &[usize],
+        expected: &[f64; MAX_K + 1],
+    ) -> usize {
+        Self::choose_deterministic_with_slopes(
+            rows,
+            fallback,
+            candidates,
+            expected,
+            &DEFAULT_DETERMINISTIC_SLOPES,
+        )
+    }
+
+    pub(super) fn choose_deterministic_for(
+        &self,
+        rows: usize,
+        fallback: usize,
+        candidates: &[usize],
+        expected: &[f64; MAX_K + 1],
+    ) -> usize {
+        let slopes = self
+            .deterministic_slopes
+            .as_ref()
+            .unwrap_or(&DEFAULT_DETERMINISTIC_SLOPES);
+        Self::choose_deterministic_with_slopes(rows, fallback, candidates, expected, slopes)
     }
 
     pub(super) fn choose(
@@ -143,6 +180,11 @@ impl RoundCosts {
         candidates: &[usize],
         expected: &[f64; MAX_K + 1],
     ) -> usize {
+        if let Some(slopes) = self.deterministic_slopes.as_ref() {
+            return Self::choose_deterministic_with_slopes(
+                shape.rows, fallback, candidates, expected, slopes,
+            );
+        }
         let Some(&full) = candidates.first() else {
             return fallback;
         };
@@ -376,6 +418,29 @@ mod tests {
             RoundCosts::choose_deterministic(16, 7, &captured, &high_c16),
             7
         );
+    }
+
+    #[test]
+    fn exl3_verify_cost_slopes_narrow_moderate_greedy_and_keep_high_accept_k2() {
+        let mut costs = RoundCosts::default();
+        costs.set_deterministic_slopes(Some([0.34, 0.38, 0.42, 0.46, 0.50]));
+        let captured = [2, 1];
+        // Moderate greedy survival (p=0.60 -> E[1]=1.60, E[2]=1.96): dense 0.055 holds K=2,
+        // while EXL3 0.34 slope switches to K=1 because 1.60/1.00 > (1.96/1.34)*1.05.
+        let mod_p = [0.0, 1.60, 1.96, 0.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(RoundCosts::choose_deterministic(1, 2, &captured, &mod_p), 2);
+        assert_eq!(costs.choose_deterministic_for(1, 2, &captured, &mod_p), 1);
+        // High greedy survival (p=0.80 -> E[1]=1.80, E[2]=2.44): EXL3 stays on K=2.
+        let high_p = [0.0, 1.80, 2.44, 0.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(costs.choose_deterministic_for(1, 2, &captured, &high_p), 2);
+        // Stochastic EXL3 (`choose`) uses the same physical slopes, immune to cold-start jitter.
+        let shape = Shape::new(1, 1024, true);
+        for _ in 0..MAX_PRICE_UPDATE_SAMPLES {
+            costs.observe(shape, 2, 0.085);
+            costs.observe(shape, 1, 0.042);
+        }
+        assert_eq!(costs.choose(shape, 2, &captured, &high_p), 2);
+        assert_eq!(costs.choose(shape, 2, &captured, &mod_p), 1);
     }
 
     #[test]

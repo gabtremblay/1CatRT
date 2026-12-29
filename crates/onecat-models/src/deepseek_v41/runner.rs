@@ -450,6 +450,14 @@ impl ModelRunner for DeepseekV41Rank {
             .collect()
     }
 
+    fn spec_verify_cost_slopes(&self) -> Option<[f64; 5]> {
+        // Tiered EXL3 incurs ~+34% extra verify cost per extra token from CPU cold-expert misses
+        // scaling linearly with verified tokens (vs +5.5% on dense HBM-resident V100 models).
+        self.exl3_bank
+            .as_ref()
+            .map(|_| [0.34, 0.38, 0.42, 0.46, 0.50])
+    }
+
     #[inline]
     fn set_mtp_capture_width(&mut self, k: usize) {
         let max_k = self.mtp_steps().max(1);

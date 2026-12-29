@@ -704,6 +704,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         mtp_captured_buckets,
         mtp_lazy_buckets,
         captured_spec_ks,
+        spec_verify_cost_slopes: runner.spec_verify_cost_slopes(),
         free_after_capture: after_graph.free_vram_bytes,
         usable_kv_blocks,
         l1_hot_kv_blocks: runner.l1_hot_kv_blocks(),

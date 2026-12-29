@@ -9,9 +9,7 @@ use onecat_ops::moe_exl3::{self as ops_exl3, Exl3CpuJobArgs, Exl3SlabTransferArg
 use onecat_ops::{DeviceMutPtr, HostMutPtr, HostPtr, OnecatStream};
 use tracing::warn;
 
-use super::exl3_bank::{
-    EXL3_H2D_RING_SLOTS, EXL3_STRATA_BATCH, EXL3_YOCO_TAIL_ROWS, Exl3TieredBank,
-};
+use super::exl3_bank::{EXL3_H2D_RING_SLOTS, EXL3_STRATA_BATCH, Exl3TieredBank};
 
 /// Contiguous slice of routes for one unique cold expert in `DualLaneScratch::cold_routes`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -123,32 +121,6 @@ pub(super) fn build_decode_tiles_into(
         i = end;
     }
     (nt, max_m)
-}
-
-/// Computes the starting row offset for YOCO tail trimming on the final layer.
-/// Returns `Some(row_start)` when all requested `logit_token_indices` lie within the
-/// final `EXL3_YOCO_TAIL_ROWS` rows of a prefill step (`num_tokens > EXL3_YOCO_TAIL_ROWS`).
-pub(super) fn yoco_tail_start(
-    num_tokens: i32,
-    is_final_layer: bool,
-    logit_token_indices: Option<&[i32]>,
-) -> usize {
-    let n = num_tokens.max(0) as usize;
-    let Some(indices) = logit_token_indices else {
-        return 0;
-    };
-    if !is_final_layer || n <= EXL3_YOCO_TAIL_ROWS || indices.is_empty() {
-        return 0;
-    }
-    let tail_start = n - EXL3_YOCO_TAIL_ROWS;
-    if indices
-        .iter()
-        .all(|&idx| idx >= 0 && (idx as usize) >= tail_start)
-    {
-        tail_start
-    } else {
-        0
-    }
 }
 
 const EXL3_STRATA_EMA_DECAY: f32 = 0.985;
@@ -622,31 +594,31 @@ impl Exl3TieredBank {
             self.last_seen_round = st.seen_round_seq;
         }
 
-        if !self.strata_enabled
-            || !self.pending_strata_swaps.is_empty()
-            || self.strata_round == self.last_strata_eval_round
-        {
+        if !self.strata_enabled || self.strata_round == self.last_strata_eval_round {
             return Ok(());
         }
         self.last_strata_eval_round = self.strata_round;
 
         let cadence = resolve_strata_cadence(self.hit_ema);
         let max_ops = cadence.max_swaps_per_step.min(EXL3_STRATA_BATCH);
+        if !self.pending_strata_swaps.is_empty() {
+            return Ok(());
+        }
+        let can_fast_lru = !self.strata_h2d_pending;
         let mut top_swaps: [(f32, usize, usize, usize); EXL3_STRATA_BATCH] =
             [(f32::NEG_INFINITY, 0, 0, 0); EXL3_STRATA_BATCH];
         let mut n_swaps = 0usize;
-        let mut top_lrus: [(f32, usize, usize, usize); EXL3_STRATA_BATCH] =
-            [(f32::NEG_INFINITY, 0, 0, 0); EXL3_STRATA_BATCH];
-        let mut n_lrus = 0usize;
+        let mut best_lru: Option<(f32, usize, usize, usize)> = None;
         for (li, layer) in self.layers.iter().enumerate() {
-            if layer.n_hot == 0
-                || layer.n_cold == 0
-                || self.strata_round.saturating_sub(layer.last_swap_round) < cadence.min_gap_rounds
-            {
+            if layer.n_hot == 0 || layer.n_cold == 0 {
                 continue;
             }
-            if let Some((hot_slot, cold_idx)) =
-                find_best_strata_swap(layer, cadence.ratio_thresh, cadence.min_cold_heat)
+            let swap_ready =
+                self.strata_round.saturating_sub(layer.last_swap_round) >= cadence.min_gap_rounds;
+            let mut layer_swapped = false;
+            if swap_ready
+                && let Some((hot_slot, cold_idx)) =
+                    find_best_strata_swap(layer, cadence.ratio_thresh, cadence.min_cold_heat)
             {
                 let gain = layer.ema_hits[layer.cold_expert_ids[cold_idx]]
                     - layer.ema_hits[layer.hot_expert_ids[hot_slot]];
@@ -656,18 +628,30 @@ impl Exl3TieredBank {
                     max_ops,
                     (gain, li, hot_slot, cold_idx),
                 );
-            } else if layer.n_lru > 0 {
-                let mut best_layer_lru: Option<(f32, usize, usize)> = None;
+                layer_swapped = true;
+            }
+            if !layer_swapped
+                && can_fast_lru
+                && layer.n_lru > 0
+                && self
+                    .strata_round
+                    .saturating_sub(layer.last_lru_promote_round)
+                    >= 8
+                && let Some(vic_idx) = layer.pick_lru_victim(u64::MAX)
+            {
+                let vic_eid = layer.lru_owner_eid[vic_idx];
+                let min_score = if vic_eid >= 0 {
+                    (layer.ema_hits[vic_eid as usize] * 1.35).max(2.5)
+                } else {
+                    2.5
+                };
                 for (cidx, &eid) in layer.cold_expert_ids.iter().enumerate() {
                     if layer.slot_map_host[eid] < 0 {
-                        let score = layer.ema_hits[eid];
-                        if score >= 1.5 && best_layer_lru.is_none_or(|(bs, _, _)| score > bs) {
-                            best_layer_lru = Some((score, eid, cidx));
+                        let s = layer.ema_hits[eid];
+                        if s >= min_score && best_lru.is_none_or(|(bs, _, _, _)| s > bs) {
+                            best_lru = Some((s, li, eid, cidx));
                         }
                     }
-                }
-                if let Some((score, eid, cidx)) = best_layer_lru {
-                    insert_top_k(&mut top_lrus, &mut n_lrus, max_ops, (score, li, eid, cidx));
                 }
             }
         }
@@ -676,10 +660,11 @@ impl Exl3TieredBank {
             swap_args[i] = (top_swaps[i].1, top_swaps[i].2, top_swaps[i].3);
         }
         let started = self.start_async_strata_batch(&swap_args[..n_swaps], stream)?;
-        let lru_budget = max_ops.saturating_sub(started);
-        for &(_, li, eid, cidx) in top_lrus[..n_lrus].iter().take(lru_budget) {
+        if started == 0
+            && let Some((_, li, eid, cidx)) = best_lru
+        {
             let _ = self.promote_cold_into_lru(li, eid, cidx, stream)?;
-            self.layers[li].last_swap_round = self.strata_round;
+            self.layers[li].last_lru_promote_round = self.strata_round;
         }
         Ok(())
     }
@@ -761,15 +746,6 @@ mod tests {
         assert_eq!(&tm[..nt], &[2, 4, 1]);
         assert_eq!(max_m, 4);
         assert_eq!(nt * 4, 12);
-    }
-
-    #[test]
-    fn yoco_tail_trim_triggers_only_on_final_layer_tail_indices() {
-        assert_eq!(yoco_tail_start(2048, false, Some(&[2047])), 0);
-        assert_eq!(yoco_tail_start(256, true, Some(&[255])), 0);
-        assert_eq!(yoco_tail_start(2048, true, None), 0);
-        assert_eq!(yoco_tail_start(2048, true, Some(&[100, 2047])), 0);
-        assert_eq!(yoco_tail_start(2048, true, Some(&[1536, 2047])), 1536);
     }
 
     #[test]

@@ -15,6 +15,10 @@ use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatGemmFp16Desc, OnecatStream, Sess
 
 use super::DeepseekV41Rank;
 use super::exl3_bank::{EXL3_H2D_RING_SLOTS, EXL3_PREFILL_CHUNK_ROWS, Exl3TieredBank};
+use super::exl3_prefill_cpu::{
+    finish_prefill_cpu_cold, launch_prefill_cpu_input_d2h, partition_prefill_cold_experts,
+    resolve_prefill_cpu_budget,
+};
 use super::types::DSV41_SWIGLU_LIMIT;
 
 const EXL3_PREFILL_SMALL_GEMV_MAX_M: usize = 10;
@@ -46,19 +50,11 @@ impl DeepseekV41Rank {
         let n_routes_total = n * k;
         let cpu_has_bf16 = ops_exl3::cpu_has_avx512_bf16();
         let allow_cpu = cpu_has_bf16 && n <= bank.prefill_cpu_max_n;
-
-        // Overlap `h_x_fp16` D2H on `h2d_stream` behind `ev_prefill_start` (only when CPU offload
-        // is enabled for this chunk size) while `stream` syncs tiny `h_topk_ids/weights`.
-        ops_mem::event_record(&bank.ev_prefill_start, stream)?;
-        ops_mem::stream_wait_event(bank.h2d_stream.raw(), &bank.ev_prefill_start)?;
-        if allow_cpu {
-            ops_mem::memcpy_d2h_slice_async(
-                &mut bank.h_x_fp16.as_mut_slice()[..n * h],
-                x_in_ptr,
-                bank.h2d_stream.raw(),
-            )?;
-            ops_mem::event_record(&bank.ev_x_d2h, bank.h2d_stream.raw())?;
-        }
+        // For short prompts (`n <= 256`), `h_x_fp16` D2H was already enqueued ahead of
+        // `run_exl3_router` in `exl3_moe.rs` (`ev_x_d2h` in flight on `h2d_stream`).
+        // For larger chunks (`n > 256`), defer D2H until after bucketing so we gather and
+        // transfer ONLY the compact unique rows `M_u` touched by small-`m` cold experts!
+        let early_x_d2h = allow_cpu && n <= 256;
         ops_mem::memcpy_d2h_slice_async(
             &mut bank.h_topk_ids.as_mut_slice()[..n_routes_total],
             DevicePtr::from_buf(&self.d_expert_ids),
@@ -134,46 +130,45 @@ impl DeepseekV41Rank {
         }
 
         // Sort cold experts ascending by token count: offload lightest cold experts to Zen 4
-        // AVX-512 BF16 (4 threads per rank). Pinned layers stream via direct PCIe DMA.
+        // AVX-512 BF16 (compact gathered unique rows for `n > 256`, direct contiguous for `n <= 256`).
         cold_all.sort_unstable_by_key(|&(_, _, len)| len);
-        let (cpu_pct, cpu_min, cpu_max) = if n <= 256 {
-            (60, 16, 128)
-        } else if layer_is_pinned {
-            (
-                ((bank.prefill_cpu_frac * 100.0) as usize).clamp(32, 54),
-                16,
-                112,
-            )
-        } else {
-            (48, 16, 112)
-        };
+        let (cpu_pct, cpu_min, cpu_max, compact_u_cap) = resolve_prefill_cpu_budget(
+            n,
+            layer_is_pinned,
+            bank.prefill_cpu_frac,
+            bank.tp_width_class,
+            bank.prefill_compact_max_u,
+        );
         let cpu_cap = (cold_all.len() * cpu_pct / 100).clamp(cpu_min, cpu_max);
-        let mut gpu_cold_small: Vec<(usize, usize, usize)> = Vec::new();
-        let mut gpu_cold_stage_list: Vec<(usize, usize, usize)> = Vec::new();
-        let mut cold_toks = Vec::new();
-        let mut cold_cidxs = Vec::new();
-        let mut cold_ws = Vec::new();
-        let mut cpu_experts_assigned = 0usize;
-        let cpu_max_m = bank.prefill_cpu_max_m;
-        for (cidx, off, len) in cold_all {
-            if allow_cpu && cpu_experts_assigned < cpu_cap && len > 0 && len <= cpu_max_m {
-                cpu_experts_assigned += 1;
-                for (&t, &w) in flat_toks[off..off + len]
-                    .iter()
-                    .zip(flat_ws[off..off + len].iter())
-                {
-                    cold_toks.push(t as i32);
-                    cold_cidxs.push(cidx as i32);
-                    cold_ws.push(w);
-                }
-            } else if len <= EXL3_PREFILL_SMALL_GEMV_MAX_M {
-                gpu_cold_small.push((cidx, off, len));
-            } else {
-                gpu_cold_stage_list.push((cidx, off, len));
-            }
-        }
+        let cpu_plan = partition_prefill_cold_experts(
+            &cold_all,
+            &flat_toks,
+            &flat_ws,
+            n,
+            allow_cpu,
+            early_x_d2h,
+            cpu_cap,
+            bank.prefill_cpu_max_m,
+            compact_u_cap,
+            EXL3_PREFILL_SMALL_GEMV_MAX_M,
+        );
+        let has_cpu_cold = cpu_plan.has_cpu_cold();
+        let gpu_cold_small = &cpu_plan.gpu_cold_small;
+        let gpu_cold_stage_list = &cpu_plan.gpu_cold_stage_list;
 
-        let has_cpu_cold = !cold_toks.is_empty();
+        // Enqueue compact GPU gather + `h_x_fp16` D2H BEFORE pre-staging GPU cold slabs so
+        // `ev_x_d2h` completes first and wakes Zen 4 AVX-512 while GPU runs hot experts.
+        launch_prefill_cpu_input_d2h(
+            bank,
+            &cpu_plan,
+            early_x_d2h,
+            n,
+            h,
+            x_in_ptr,
+            d_cpu_out_mut,
+            d_cpu_out_ro,
+            stream,
+        )?;
 
         // Pack large-m GPU experts' token indices & weights into pinned memory once -> ONE async H2D!
         let mut gpu_hot_spans: Vec<(i32, usize, usize)> = Vec::with_capacity(gpu_hot_large.len());
@@ -189,7 +184,7 @@ impl DeepseekV41Rank {
                 gpu_hot_spans.push((slot, cursor, len));
                 cursor += len;
             }
-            for &(cidx, off, len) in &gpu_cold_stage_list {
+            for &(cidx, off, len) in gpu_cold_stage_list {
                 h_tidx[cursor..cursor + len].copy_from_slice(&flat_toks[off..off + len]);
                 h_rw[cursor..cursor + len].copy_from_slice(&flat_ws[off..off + len]);
                 gpu_cold_spans.push((cidx, cursor, len));
@@ -289,11 +284,11 @@ impl DeepseekV41Rank {
             if has_cpu_cold && !cpu_submitted && (i & 7) == 7 && bank.ev_x_d2h.is_ready()? {
                 bank.submit_prefill_cpu_cold(
                     local_layer,
-                    num_tokens,
+                    cpu_plan.cpu_num_tokens,
                     h,
-                    &cold_toks,
-                    &cold_cidxs,
-                    &cold_ws,
+                    &cpu_plan.cold_toks,
+                    &cpu_plan.cold_cidxs,
+                    &cpu_plan.cold_ws,
                 )?;
                 cpu_submitted = true;
             }
@@ -302,11 +297,11 @@ impl DeepseekV41Rank {
             bank.ev_x_d2h.sync()?;
             bank.submit_prefill_cpu_cold(
                 local_layer,
-                num_tokens,
+                cpu_plan.cpu_num_tokens,
                 h,
-                &cold_toks,
-                &cold_cidxs,
-                &cold_ws,
+                &cpu_plan.cold_toks,
+                &cpu_plan.cold_cidxs,
+                &cpu_plan.cold_ws,
             )?;
         }
 
@@ -315,7 +310,7 @@ impl DeepseekV41Rank {
             Self::run_prefill_small_cold_waves(
                 bank,
                 local_layer,
-                &gpu_cold_small,
+                gpu_cold_small,
                 &small_cold_waves,
                 &flat_toks,
                 &flat_ws,
@@ -377,22 +372,17 @@ impl DeepseekV41Rank {
         }
 
         if has_cpu_cold {
-            let t_wait = std::time::Instant::now();
-            let cpu_ms = bank.cpu_pool.wait()?;
-            let wait_ms = t_wait.elapsed().as_secs_f64() * 1000.0;
-            if layer_is_pinned && n > 256 && cpu_ms > 1.0 {
-                if wait_ms > 2.0 {
-                    bank.prefill_cpu_frac = (bank.prefill_cpu_frac - 0.02).clamp(0.32, 0.54);
-                } else if wait_ms < 0.2 {
-                    bank.prefill_cpu_frac = (bank.prefill_cpu_frac + 0.01).clamp(0.32, 0.54);
-                }
-            }
-            ops_mem::memcpy_h2d_slice_async(
+            finish_prefill_cpu_cold(
+                bank,
+                &cpu_plan,
+                layer_is_pinned,
+                n,
+                h,
                 d_cpu_out_mut,
-                &bank.h_cpu_out_fp32.as_slice()[..n * h],
+                d_cpu_out_ro,
+                out_fp32_ptr,
                 stream,
             )?;
-            ops_exl3::add_fp32_inplace(out_fp32_ptr, d_cpu_out_ro, (n * h) as i64, stream)?;
         }
         // Record prefill heat into Strata EMA without blocking prefill TTFT (promotions run
         // between decode steps via `drain_strata_and_promote`).

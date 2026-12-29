@@ -288,7 +288,8 @@ pub(super) fn compute_post_plan_scratch_bytes(
         + 2 * EXL3_PREFILL_CHUNK_ROWS * inter_local * 2
         + EXL3_PREFILL_CHUNK_ROWS * inter_local * 2
         + EXL3_PREFILL_CHUNK_ROWS * hidden_size * 2
-        + max_step_tokens * top_k * (8 + 4);
+        + max_step_tokens * top_k * (8 + 4)
+        + max_step_tokens * 4;
     bounce + ovf + slot_maps + dec_ws + pref_ws + EXL3_SCRATCH_ALLOC_PAD_BYTES
 }
 

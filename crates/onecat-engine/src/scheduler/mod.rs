@@ -523,6 +523,12 @@ impl ContinuousScheduler {
         self
     }
 
+    /// Configures runner-specific deterministic greedy verify cost slopes (`None` = dense defaults).
+    pub fn with_spec_verify_cost_slopes(mut self, slopes: Option<[f64; 5]>) -> Self {
+        self.adaptive_spec.set_verify_cost_slopes(slopes);
+        self
+    }
+
     /// Enables or disables grammar Jump-Forward multi-token ingest (disabled in PP mode where
     /// `ForcedSingleTokenMask` cannot be enforced on remote stage workers).
     pub fn with_jump_forward(mut self, enabled: bool) -> Self {

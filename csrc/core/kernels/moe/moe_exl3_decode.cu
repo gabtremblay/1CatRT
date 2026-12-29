@@ -1152,4 +1152,71 @@ OnecatStatus onecat_moe_exl3_add_fp32_inplace(
   return ONECAT_OK;
 }
 
+__global__ void exl3_scatter_add_rows_fp32_vec4_kernel(
+    float* __restrict__ out_fp32, const float* __restrict__ compact_fp32,
+    const int32_t* __restrict__ row_ids, int32_t num_rows, int32_t cols4) {
+  const int32_t r = static_cast<int32_t>(blockIdx.y);
+  const int32_t c4 = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (r >= num_rows || c4 >= cols4) return;
+  const int32_t dst_row = row_ids[r];
+  if (dst_row < 0) return;
+  const int64_t dst_off = static_cast<int64_t>(dst_row) * cols4 + c4;
+  const int64_t src_off = static_cast<int64_t>(r) * cols4 + c4;
+  float4 d = reinterpret_cast<float4*>(out_fp32)[dst_off];
+  const float4 s = reinterpret_cast<const float4*>(compact_fp32)[src_off];
+  d.x += s.x;
+  d.y += s.y;
+  d.z += s.z;
+  d.w += s.w;
+  reinterpret_cast<float4*>(out_fp32)[dst_off] = d;
+}
+
+__global__ void exl3_scatter_add_rows_fp32_scalar_kernel(
+    float* __restrict__ out_fp32, const float* __restrict__ compact_fp32,
+    const int32_t* __restrict__ row_ids, int32_t num_rows, int32_t hidden_size) {
+  const int32_t r = static_cast<int32_t>(blockIdx.y);
+  const int32_t c = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (r >= num_rows || c >= hidden_size) return;
+  const int32_t dst_row = row_ids[r];
+  if (dst_row < 0) return;
+  out_fp32[static_cast<int64_t>(dst_row) * hidden_size + c] +=
+      compact_fp32[static_cast<int64_t>(r) * hidden_size + c];
+}
+
+OnecatStatus onecat_moe_exl3_scatter_add_rows_fp32(
+    float* out_fp32, const float* compact_fp32, const int32_t* row_ids,
+    int32_t num_rows, int32_t hidden_size, OnecatStream stream) {
+  if (num_rows < 0 || hidden_size <= 0) {
+    onecat::detail::set_last_error("onecat_moe_exl3_scatter_add_rows_fp32: invalid dims");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (num_rows == 0) return ONECAT_OK;
+  if (!out_fp32 || !compact_fp32 || !row_ids) {
+    onecat::detail::set_last_error("onecat_moe_exl3_scatter_add_rows_fp32: null pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice sd(onecat::detail::unwrap_stream_device(stream));
+  ONECAT_CUDA_CHECK(sd.err);
+  cudaStream_t cs = onecat::detail::unwrap_stream(stream);
+  constexpr int kThreads = 256;
+  const bool aligned16 =
+      ((reinterpret_cast<uintptr_t>(out_fp32) & 15u) == 0u) &&
+      ((reinterpret_cast<uintptr_t>(compact_fp32) & 15u) == 0u) &&
+      ((hidden_size & 3) == 0);
+  if (aligned16) {
+    const int32_t cols4 = hidden_size >> 2;
+    dim3 grid(static_cast<unsigned>((cols4 + kThreads - 1) / kThreads),
+              static_cast<unsigned>(num_rows));
+    exl3_scatter_add_rows_fp32_vec4_kernel<<<grid, kThreads, 0, cs>>>(
+        out_fp32, compact_fp32, row_ids, num_rows, cols4);
+  } else {
+    dim3 grid(static_cast<unsigned>((hidden_size + kThreads - 1) / kThreads),
+              static_cast<unsigned>(num_rows));
+    exl3_scatter_add_rows_fp32_scalar_kernel<<<grid, kThreads, 0, cs>>>(
+        out_fp32, compact_fp32, row_ids, num_rows, hidden_size);
+  }
+  ONECAT_CUDA_CHECK(cudaGetLastError());
+  return ONECAT_OK;
+}
+
 }  // extern "C"

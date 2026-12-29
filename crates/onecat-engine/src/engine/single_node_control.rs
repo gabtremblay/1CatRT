@@ -428,7 +428,8 @@ pub(super) fn apply_wake_reports(
                 .uses_shifted_mtp_prefix(r0.accel.as_ref()),
         )
         .with_decode_frontier_checkpoints(decode_frontier)
-        .with_captured_spec_ks(captured_spec_ks);
+        .with_captured_spec_ks(captured_spec_ks)
+        .with_spec_verify_cost_slopes(r0.spec_verify_cost_slopes);
 }
 
 /// Runs real GPU last-layer hidden-state extraction for one batched `ControlCmd::Embed` using

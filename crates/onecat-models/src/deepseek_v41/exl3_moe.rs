@@ -28,7 +28,8 @@ use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
 use super::exl3_bank::{EXL3_DOORBELL_TIMEOUT_MS, EXL3_DUAL_LANE_MAX_TOKENS, EXL3_H2D_RING_SLOTS};
-use super::exl3_strata::{ColdGroupSpan, build_decode_tiles_into, yoco_tail_start};
+use super::exl3_prefill_cpu::{resolve_dual_lane_gpu_cold_cap, yoco_tail_start};
+use super::exl3_strata::{ColdGroupSpan, build_decode_tiles_into};
 use super::moe::MoeDeferMode;
 use super::types::{
     DSV41_ROUTED_SCALING_FACTOR, DSV41_SWIGLU_LIMIT, MoeWeights, is_qpn8_direct,
@@ -195,7 +196,31 @@ impl DeepseekV41Rank {
             ops_mem::event_record(&self.ev_shared_done, sh_stream)?;
         }
 
-        // 2. Native 1CatRT FP32 Router (sqrtsoftplus + e_score_bias / e_score_bias_vl).
+        // 2. Overlap Regime-2 (`4 <= n <= 24`) and short-prompt (`<= 256`) `h_x_fp16` D2H on
+        // `h2d_stream` ahead of the router so activations arrive on host while router runs.
+        let doorbell_cap = self.exl3_bank.as_ref().map_or(0, |b| b.doorbell_max_tokens);
+        let can_doorbell =
+            active_tokens <= doorbell_cap && self.top_k == 6 && self.hidden_size == 5120;
+        let overlap_x_d2h = !can_doorbell
+            && (active_tokens <= EXL3_DUAL_LANE_MAX_TOKENS
+                || (active_tokens <= 256
+                    && ops_exl3::cpu_has_avx512_bf16()
+                    && self
+                        .exl3_bank
+                        .as_ref()
+                        .is_some_and(|b| (active_tokens as usize) <= b.prefill_cpu_max_n)));
+        if overlap_x_d2h && let Some(bank) = self.exl3_bank.as_mut() {
+            ops_mem::event_record(&bank.ev_prefill_start, stream)?;
+            ops_mem::stream_wait_event(bank.h2d_stream.raw(), &bank.ev_prefill_start)?;
+            ops_mem::memcpy_d2h_slice_async(
+                &mut bank.h_x_fp16.as_mut_slice()[..(active_tokens as usize) * h],
+                x_in_ptr,
+                bank.h2d_stream.raw(),
+            )?;
+            ops_mem::event_record(&bank.ev_x_d2h, bank.h2d_stream.raw())?;
+        }
+
+        // 3. Native 1CatRT FP32 Router (sqrtsoftplus + e_score_bias / e_score_bias_vl).
         self.run_exl3_router(
             sess,
             &self.layers[local_layer].moe,
@@ -205,10 +230,7 @@ impl DeepseekV41Rank {
             stream,
         )?;
 
-        // 3. Tiered EXL3 Routed MoE Dispatch (3 regimes).
-        let doorbell_cap = self.exl3_bank.as_ref().map_or(0, |b| b.doorbell_max_tokens);
-        let can_doorbell =
-            active_tokens <= doorbell_cap && self.top_k == 6 && self.hidden_size == 5120;
+        // 4. Tiered EXL3 Routed MoE Dispatch (3 regimes).
         if can_doorbell {
             self.run_exl3_doorbell_decode(
                 local_layer,
@@ -508,11 +530,6 @@ impl DeepseekV41Rank {
             DevicePtr::from_buf(&self.d_expert_weights),
             stream,
         )?;
-        ops_mem::memcpy_d2h_slice_async(
-            &mut bank.h_x_fp16.as_mut_slice()[..n * h],
-            x_in_ptr,
-            stream,
-        )?;
         ops_mem::stream_sync(stream)?;
 
         let mut dl = std::mem::take(&mut bank.dl_scratch);
@@ -573,20 +590,17 @@ impl DeepseekV41Rank {
             dl.cold_groups
                 .sort_unstable_by(|a, b| b.len.cmp(&a.len).then_with(|| a.eid.cmp(&b.eid)));
 
-            // True 65/35 Dual-Lane Cold Split (4 <= n <= 24): stream 65% of unique cold misses
-            // via async PCIe DMA into live LRU/ovf while 35% run concurrently on Zen 4 AVX-512.
             let layer_is_pinned = bank.layers[local_layer].cold_slabs.is_pinned();
             let can_gpu_cold_lane = bank.ovf_gpu.is_some() || bank.layers[local_layer].n_lru > 0;
-            let gpu_cold_cap = if can_gpu_cold_lane && !dl.cold_groups.is_empty() {
-                if dl.cold_groups.len() == 1 {
-                    usize::from(layer_is_pinned || dl.cold_groups[0].len >= 2)
-                } else {
-                    let pct = if layer_is_pinned { 65 } else { 55 };
-                    ((dl.cold_groups.len() * pct + 50) / 100).clamp(1, EXL3_H2D_RING_SLOTS)
-                }
-            } else {
-                0
-            };
+            let gpu_cold_cap = resolve_dual_lane_gpu_cold_cap(
+                &dl.cold_groups,
+                can_gpu_cold_lane,
+                layer_is_pinned,
+                bank.tp_width_class,
+                bank.dl_wide_gpu_pct,
+                bank.dl_narrow_gpu_pct,
+                EXL3_H2D_RING_SLOTS,
+            );
 
             for grp in dl.cold_groups.iter().skip(gpu_cold_cap) {
                 for &(_, cidx, t, w) in &dl.cold_routes[grp.start..grp.start + grp.len] {
@@ -596,9 +610,10 @@ impl DeepseekV41Rank {
                 }
             }
 
-            // 1. Launch async AVX-512 CPU cold lane FIRST so Zen 4 threads start immediately.
+            // 1. Launch async AVX-512 CPU cold lane FIRST (h_x_fp16 D2H overlapped with router).
             let has_cpu_cold = !dl.cpu_cold_toks.is_empty();
             if has_cpu_cold {
+                bank.ev_x_d2h.sync()?;
                 let layer = &bank.layers[local_layer];
                 let job = Exl3CpuJobArgs {
                     out_fp32: HostMutPtr::from_mut_slice(

@@ -426,6 +426,7 @@ pub(super) struct RankInitReport {
     pub(super) mtp_captured_buckets: Vec<usize>,
     pub(super) mtp_lazy_buckets: Vec<usize>,
     pub(super) captured_spec_ks: Vec<(usize, Vec<usize>)>,
+    pub(super) spec_verify_cost_slopes: Option<[f64; 5]>,
     pub(super) free_after_capture: u64,
     pub(super) usable_kv_blocks: usize,
     pub(super) l1_hot_kv_blocks: usize,

@@ -456,7 +456,8 @@ impl OnecatEngine {
             .with_l2_state_cache(l2_state_slots)
             .with_mtp_prefix_next(model_cfg.family.uses_shifted_mtp_prefix(Some(&plan.accel)))
             .with_decode_frontier_checkpoints(decode_frontier)
-            .with_captured_spec_ks(captured_spec_ks);
+            .with_captured_spec_ks(captured_spec_ks)
+            .with_spec_verify_cost_slopes(reports.first().and_then(|r| r.spec_verify_cost_slopes));
         if let Some(max_rows) = split_saves_override {
             scheduler = scheduler.with_split_saves(max_rows);
         }

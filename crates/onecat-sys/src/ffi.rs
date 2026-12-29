@@ -10194,6 +10194,14 @@ crate::onecat_ffi_dispatch! {
         num_elems: i64,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_scatter_add_rows_fp32(
+        out_fp32: *mut f32,
+        compact_fp32: *const f32,
+        row_ids: *const i32,
+        num_rows: i32,
+        hidden_size: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_moe_exl3_doorbell_create(
         sess: OnecatSession,
         out_db: *mut OnecatMoeExl3Doorbell,

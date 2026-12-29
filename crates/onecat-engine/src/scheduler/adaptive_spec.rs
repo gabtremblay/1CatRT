@@ -126,6 +126,12 @@ impl AdaptiveSpecController {
         }
     }
 
+    /// Sets runner-specific verify cost slopes for deterministic greedy dynamic-K selection.
+    #[inline]
+    pub fn set_verify_cost_slopes(&mut self, slopes: Option<[f64; 5]>) {
+        self.costs.set_deterministic_slopes(slopes);
+    }
+
     /// Builder helper for [`Self::set_captured_spec_ks`].
     pub fn with_captured_spec_ks(mut self, tiers: Vec<(usize, Vec<usize>)>) -> Self {
         self.set_captured_spec_ks(tiers);
@@ -350,7 +356,9 @@ impl AdaptiveSpecController {
             return fallback;
         }
         let expected = self.expected_yields(ids);
-        let selected = RoundCosts::choose_deterministic(ids.len(), fallback, allowed, &expected);
+        let selected = self
+            .costs
+            .choose_deterministic_for(ids.len(), fallback, allowed, &expected);
         if selected != fallback {
             self.costs.overrides += 1;
         }

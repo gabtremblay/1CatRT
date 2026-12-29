@@ -355,6 +355,12 @@ pub trait ModelRunner: Send {
         self.spec_capture_widths()
     }
 
+    /// Optional per-batch verify cost slopes `[B<=1, B==2, B<=4, B<=8, B>8]` for deterministic
+    /// greedy dynamic-K selection (`None` uses the dense SM70 roofline defaults).
+    fn spec_verify_cost_slopes(&self) -> Option<[f64; 5]> {
+        None
+    }
+
     /// Selects the active draft width `k` for subsequent `prepare_mtp_*_capture` and
     /// `forward_mtp_*_prepared` calls during multi-tier CUDA Graph warmup.
     fn set_mtp_capture_width(&mut self, _k: usize) {}

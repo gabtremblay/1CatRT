@@ -31,6 +31,13 @@ pub(super) const EXL3_YOCO_TAIL_ROWS: usize = 512;
 pub(super) const EXL3_DOORBELL_SPIN_US: i64 = 2500;
 pub(super) const EXL3_DOORBELL_TIMEOUT_MS: i32 = 4000;
 
+fn env_usize(key: &str, default: usize) -> usize {
+    std::env::var(key)
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
 /// Computes Zen 4 core affinity `(num_threads, decode_threads, cpu_ids)` for `rank`.
 pub(super) fn resolve_zen4_cpu_pinning(
     rank: usize,
@@ -47,25 +54,36 @@ pub(super) fn resolve_zen4_cpu_pinning(
     let (n_th, default_dec_th, cpu_ids) = if let Some(th) = env_th {
         (th.max(1), th.max(1), Vec::new())
     } else if tp_size == 4 && n_cpus >= 16 {
-        // ReVolta 4/4/4/4 Zen 4 affinity with asymmetric decode threads `[4, 4, 2, 2]`:
-        // - All 4 ranks get 4 threads (2 physical cores + 2 SMT siblings) for BF16 prefill
-        //   so Ranks 2-3 are never a 2x prefill straggler.
-        // - During decode (`max_m < 4`), Ranks 0-1 use all 4 threads (`[0,1,8,9]`, `[2,3,10,11]`)
-        //   while Ranks 2-3 use only their 2 physical cores (`[4,5]`, `[6,7]`), keeping siblings
-        //   `[12,13,14,15]` parked for RankWorkers, Tokio HTTP, and raw NVMe MFlashKV I/O.
         let r = rank % 4;
-        let ids: Vec<i32> = if pin_enabled {
-            match r {
-                0 => vec![0, 1, 8, 9],
-                1 => vec![2, 3, 10, 11],
-                2 => vec![4, 5, 12, 13],
-                _ => vec![6, 7, 14, 15],
-            }
+        let asym31 = std::env::var("ONECAT_EXL3_CPU_LAYOUT")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("asym31"));
+        if asym31 {
+            let ids = if pin_enabled {
+                match r {
+                    0 => vec![0, 1, 2, 8, 9, 10],
+                    1 => vec![3, 4, 5, 11, 12, 13],
+                    2 => vec![6, 14],
+                    _ => vec![7, 15],
+                }
+            } else {
+                Vec::new()
+            };
+            let n_rank = if r < 2 { 6 } else { 2 };
+            (n_rank, n_rank, ids)
         } else {
-            Vec::new()
-        };
-        let dth = if r < 2 { 4 } else { 2 };
-        (4, dth, ids)
+            let ids = if pin_enabled {
+                match r {
+                    0 => vec![0, 1, 8, 9],
+                    1 => vec![2, 3, 10, 11],
+                    2 => vec![4, 5, 12, 13],
+                    _ => vec![6, 7, 14, 15],
+                }
+            } else {
+                Vec::new()
+            };
+            (4, if r < 2 { 4 } else { 2 }, ids)
+        }
     } else if tp_size > 1 {
         let per = (n_cpus / tp_size).max(1);
         let ids = if pin_enabled {
@@ -86,10 +104,7 @@ pub(super) fn resolve_zen4_cpu_pinning(
         (n, n, ids)
     };
 
-    let env_dec = std::env::var("ONECAT_EXL3_CPU_DECODE_THREADS")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok());
-    let decode_th = env_dec.map_or(default_dec_th, |d| d.clamp(1, n_th));
+    let decode_th = env_usize("ONECAT_EXL3_CPU_DECODE_THREADS", default_dec_th).clamp(1, n_th);
     (n_th, decode_th, cpu_ids)
 }
 
@@ -236,6 +251,7 @@ pub(super) struct Exl3LayerBank {
     pub(super) cold_expert_ids: Vec<usize>,
     pub(super) ema_hits: Vec<f32>,
     pub(super) last_swap_round: u64,
+    pub(super) last_lru_promote_round: u64,
 }
 
 impl Exl3LayerBank {
@@ -314,6 +330,10 @@ pub(super) struct Exl3TieredBank {
     pub(super) prefill_cpu_frac: f32,
     pub(super) prefill_cpu_max_n: usize,
     pub(super) prefill_cpu_max_m: usize,
+    pub(super) prefill_compact_max_u: usize,
+    pub(super) tp_width_class: i8,
+    pub(super) dl_wide_gpu_pct: usize,
+    pub(super) dl_narrow_gpu_pct: usize,
 
     // Reusable GPU decode/doorbell scratch
     pub(super) d_ws_x_rot: DeviceBuffer,
@@ -340,8 +360,10 @@ pub(super) struct Exl3TieredBank {
     pub(super) d_prefill_y_rot: DeviceBuffer,
     pub(super) d_prefill_tidx: DeviceBuffer,
     pub(super) d_prefill_rw: DeviceBuffer,
+    pub(super) d_prefill_u_toks: DeviceBuffer,
     pub(super) h_prefill_tidx: PinnedBuf<i64>,
     pub(super) h_prefill_rw: PinnedBuf<f32>,
+    pub(super) h_prefill_u_toks: PinnedBuf<i32>,
 
     // Pinned host staging for Dual-Lane CPU+GPU (decode 4..=24 and prefill > 24).
     // Device staging for CPU output reuses `DeepseekV41Rank::d_moe_out_fp32` (disjoint lifetime).
@@ -387,6 +409,23 @@ impl Exl3TieredBank {
         let bounds = h128_tp_bounds(moe_inter_full, tp_size)?;
         let (i0, i1) = bounds[rank];
         let inter_local = i1 - i0;
+        let max_inter = bounds
+            .iter()
+            .map(|&(a, b)| b - a)
+            .max()
+            .unwrap_or(inter_local);
+        let min_inter = bounds
+            .iter()
+            .map(|&(a, b)| b - a)
+            .min()
+            .unwrap_or(inter_local);
+        let tp_width_class: i8 = if max_inter == min_inter {
+            0
+        } else if inter_local == max_inter {
+            1
+        } else {
+            -1
+        };
         let layer_ids: Vec<usize> = (start_layer..end_layer).collect();
         let n_local = layer_ids.len();
 
@@ -571,6 +610,7 @@ impl Exl3TieredBank {
                 cold_expert_ids: cold_ids.clone(),
                 ema_hits: vec![0.0f32; num_experts],
                 last_swap_round: 0,
+                last_lru_promote_round: 0,
             });
         }
 
@@ -608,8 +648,10 @@ impl Exl3TieredBank {
         let d_prefill_y_rot = sess.alloc_buffer(EXL3_PREFILL_CHUNK_ROWS * hidden_size * 2)?;
         let d_prefill_tidx = sess.alloc_buffer(max_prefill_routes * 8)?;
         let d_prefill_rw = sess.alloc_buffer(max_prefill_routes * 4)?;
+        let d_prefill_u_toks = sess.alloc_buffer((max_step_tokens * 4).max(256))?;
         let h_prefill_tidx = PinnedBuf::<i64>::zeroed(max_prefill_routes)?;
         let h_prefill_rw = PinnedBuf::<f32>::zeroed(max_prefill_routes)?;
+        let h_prefill_u_toks = PinnedBuf::<i32>::zeroed(max_step_tokens.max(1))?;
 
         let h_topk_ids = PinnedBuf::<i32>::zeroed(max_step_tokens * top_k)?;
         let h_topk_weights = PinnedBuf::<f32>::zeroed(max_step_tokens * top_k)?;
@@ -667,10 +709,10 @@ impl Exl3TieredBank {
             pending_strata_swaps: Vec::with_capacity(EXL3_STRATA_BATCH),
             dl_scratch: super::exl3_strata::DualLaneScratch::with_capacity(max_routes),
             tile_pairs: Vec::with_capacity(max_routes),
-            doorbell_max_tokens: std::env::var("ONECAT_EXL3_DOORBELL_MAX_TOKENS")
-                .ok()
-                .and_then(|s| s.trim().parse::<i32>().ok())
-                .unwrap_or(EXL3_DOORBELL_DEFAULT_MAX_TOKENS)
+            doorbell_max_tokens: (env_usize(
+                "ONECAT_EXL3_DOORBELL_MAX_TOKENS",
+                EXL3_DOORBELL_DEFAULT_MAX_TOKENS as usize,
+            ) as i32)
                 .clamp(1, EXL3_DUAL_LANE_MAX_TOKENS),
             doorbell_armed: false,
             last_seen_round: 0,
@@ -682,15 +724,13 @@ impl Exl3TieredBank {
                 .ok()
                 .is_none_or(|v| !matches!(v.trim(), "0" | "false" | "off")),
             total_strata_swaps: 0,
-            prefill_cpu_frac: 0.48,
-            prefill_cpu_max_n: std::env::var("ONECAT_EXL3_PREFILL_CPU_MAX_N")
-                .ok()
-                .and_then(|s| s.trim().parse::<usize>().ok())
-                .unwrap_or(4608),
-            prefill_cpu_max_m: std::env::var("ONECAT_EXL3_PREFILL_CPU_MAX_M")
-                .ok()
-                .and_then(|s| s.trim().parse::<usize>().ok())
-                .unwrap_or(64),
+            prefill_cpu_frac: 0.54,
+            prefill_cpu_max_n: env_usize("ONECAT_EXL3_PREFILL_CPU_MAX_N", 16384),
+            prefill_cpu_max_m: env_usize("ONECAT_EXL3_PREFILL_CPU_MAX_M", 64),
+            prefill_compact_max_u: env_usize("ONECAT_EXL3_PREFILL_COMPACT_MAX_U", 4096),
+            tp_width_class,
+            dl_wide_gpu_pct: env_usize("ONECAT_EXL3_DL_WIDE_GPU_PCT", 60).clamp(20, 90),
+            dl_narrow_gpu_pct: env_usize("ONECAT_EXL3_DL_NARROW_GPU_PCT", 65).clamp(20, 95),
             d_ws_x_rot,
             d_ws_partial,
             d_ws_inter_rot,
@@ -713,8 +753,10 @@ impl Exl3TieredBank {
             d_prefill_y_rot,
             d_prefill_tidx,
             d_prefill_rw,
+            d_prefill_u_toks,
             h_prefill_tidx,
             h_prefill_rw,
+            h_prefill_u_toks,
             h_topk_ids,
             h_topk_weights,
             h_x_fp16,

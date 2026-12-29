@@ -209,21 +209,18 @@ pub fn cpu_has_avx512_bf16() -> bool {
     unsafe { ffi::onecat_moe_exl3_cpu_has_avx512_bf16() }
 }
 
-/// Apply orthonormal Block-128 Walsh-Hadamard transform with optional FP16 pre/post scales.
 #[inline]
 pub fn had128_scale(desc: &OnecatMoeExl3Had128Desc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_moe_exl3_had128_scale(desc, stream) })?;
     Ok(())
 }
 
-/// Reconstruct an EXL3 `mul1` trellis tensor into a dense FP16 weight tile `[kb*16, nb_out*16]`.
 #[inline]
 pub fn reconstruct_fp16(desc: &OnecatMoeExl3ReconstructDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_moe_exl3_reconstruct_fp16(desc, stream) })?;
     Ok(())
 }
 
-/// Fused 1-launch EXL3 `mul1` reconstruction of `(w1, w3, w2)` for one routed expert.
 #[inline]
 pub fn reconstruct_expert_fp16(
     desc: &OnecatMoeExl3ReconstructExpertDesc,
@@ -233,7 +230,6 @@ pub fn reconstruct_expert_fp16(
     Ok(())
 }
 
-/// Prefill fused gather + pre-scale + Block-H128 input rotation.
 #[inline]
 pub fn prefill_gather_had128(
     desc: &OnecatMoeExl3PrefillGatherDesc,
@@ -243,7 +239,6 @@ pub fn prefill_gather_had128(
     Ok(())
 }
 
-/// Prefill fused post-H128 + `w13_svh` + clamped SwiGLU + route weight + `w2_suh` + pre-H128.
 #[inline]
 pub fn prefill_w13_epilogue(
     desc: &OnecatMoeExl3PrefillEpilogueDesc,
@@ -253,7 +248,6 @@ pub fn prefill_w13_epilogue(
     Ok(())
 }
 
-/// Prefill fused post-H128 + `w2_svh` + FP32 atomic scatter-add into `[total_tokens, hidden_size]`.
 #[inline]
 pub fn prefill_w2_scatter_add(
     desc: &OnecatMoeExl3PrefillScatterDesc,
@@ -263,7 +257,6 @@ pub fn prefill_w2_scatter_add(
     Ok(())
 }
 
-/// Grouped EXL3 decode forward (handles Hot VRAM, LRU VRAM, and Overflow VRAM banks in one call).
 #[inline]
 pub fn decode_grouped_forward(
     desc: &OnecatMoeExl3DecodeGroupedDesc,
@@ -273,14 +266,12 @@ pub fn decode_grouped_forward(
     Ok(())
 }
 
-/// Stage a contiguous 256B-aligned packed host expert slab into GPU slot `slot`.
 #[inline]
 pub fn stage_slab_h2d(desc: &OnecatMoeExl3SlabTransferDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_moe_exl3_stage_slab_h2d(desc, stream) })?;
     Ok(())
 }
 
-/// Pack GPU slot `slot` into a contiguous 256B-aligned host slab via `gpu_bounce`.
 #[inline]
 pub fn pack_slab_d2h(desc: &OnecatMoeExl3SlabTransferDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_moe_exl3_pack_slab_d2h(desc, stream) })?;
@@ -300,6 +291,29 @@ pub fn add_fp32_inplace(
             dst_fp32.as_typed_mut_ptr::<f32>(),
             src_fp32.as_typed_ptr::<f32>(),
             num_elems,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// Unique-row FP32 scatter-add (`out[row_ids[r], :] += compact[r, :]`) for compact CPU offload.
+#[inline]
+pub fn scatter_add_rows_fp32(
+    out_fp32: DeviceMutPtr,
+    compact_fp32: DevicePtr,
+    row_ids: DevicePtr,
+    num_rows: i32,
+    hidden_size: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_moe_exl3_scatter_add_rows_fp32(
+            out_fp32.as_typed_mut_ptr::<f32>(),
+            compact_fp32.as_typed_ptr::<f32>(),
+            row_ids.as_typed_ptr::<i32>(),
+            num_rows,
+            hidden_size,
             stream,
         )
     })?;
@@ -676,9 +690,10 @@ pub fn make_reconstruct_desc(
     nb_offset: i32,
     k2: i32,
 ) -> OnecatMoeExl3ReconstructDesc {
+    let (out_fp16, trellis) = (out_fp16.as_mut_ptr(), trellis.as_ptr().cast());
     OnecatMoeExl3ReconstructDesc {
-        out_fp16: out_fp16.as_mut_ptr(),
-        trellis: trellis.as_ptr().cast(),
+        out_fp16,
+        trellis,
         kb,
         nb_out,
         nb_full,
@@ -687,8 +702,7 @@ pub fn make_reconstruct_desc(
     }
 }
 
-/// Helper to build `OnecatMoeExl3ReconstructExpertDesc` from typed device pointers.
-/// `outs` and `trellises` are ordered `[w1, w3, w2]`.
+/// Helper to build `OnecatMoeExl3ReconstructExpertDesc` from typed device pointers (`[w1, w3, w2]`).
 #[inline]
 pub fn make_reconstruct_expert_desc(
     outs: [DeviceMutPtr; 3],
@@ -758,9 +772,14 @@ mod tests {
 
     #[test]
     fn cpu_job_args_rejects_mismatched_route_lengths() {
-        let mut out = [0.0f32; 128];
-        let x = [0u16; 128];
-        let cold = [0u8; 256];
+        let (mut out, x, cold) = ([0.0f32; 128], [0u16; 128], [0u8; 256]);
+        let geom = Exl3LayerGeometry {
+            num_suh_projs: 1,
+            hidden_size: 128,
+            inter_size: 128,
+            k2: 6,
+            swiglu_limit: 10.0,
+        };
         let args = Exl3CpuJobArgs {
             out_fp32: HostMutPtr::from_mut_slice(&mut out),
             x_fp16: HostPtr::from_slice(&x),
@@ -771,13 +790,7 @@ mod tests {
             slab_bytes: 256,
             num_tokens: 1,
             num_cold: 1,
-            geom: Exl3LayerGeometry {
-                num_suh_projs: 1,
-                hidden_size: 128,
-                inter_size: 128,
-                k2: 6,
-                swiglu_limit: 10.0,
-            },
+            geom,
             offsets: [0; 6],
         };
         assert!(args.to_desc().is_err());

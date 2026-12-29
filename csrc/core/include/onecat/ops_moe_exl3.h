@@ -166,6 +166,10 @@ OnecatStatus onecat_moe_exl3_add_fp32_inplace(
     float* dst_fp32, const float* src_fp32, int64_t num_elems,
     OnecatStream stream);
 
+OnecatStatus onecat_moe_exl3_scatter_add_rows_fp32(
+    float* out_fp32, const float* compact_fp32, const int32_t* row_ids,
+    int32_t num_rows, int32_t hidden_size, OnecatStream stream);
+
 // ---- Zero-Sync GPU-Doorbell (CUDA-Graph Capturable Cold-Expert Overlap) ----
 
 OnecatStatus onecat_moe_exl3_doorbell_create(
