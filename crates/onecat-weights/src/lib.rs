@@ -111,7 +111,9 @@ pub use pack_dsv41::{
 pub use pack_dsv41_dspark_exl3::{has_embedded_exl3_dspark, pack_deepseek_v41_dspark_exl3};
 pub use pack_dsv41_exl3::{is_exl3_checkpoint, pack_deepseek_v41_exl3_stage};
 pub use pack_engram::{
-    ENGRAM_ROW_BYTES, EngramLayerStats, EngramPackOptions, EngramPackStats, pack_engram_sidecars,
+    ENGRAM_CODE_BYTES, ENGRAM_ROW_BYTES, ENGRAM_SCALE_BYTES, EngramLayerStats, EngramPackOptions,
+    EngramPackStats, copy_engram_sidecar_safetensors, crc32_ieee, pack_engram_sidecars,
+    resolve_engram_layers,
 };
 pub use pack_gemma4::{Gemma4PackMeta, Gemma4PackOptions, pack_gemma4_to_onecw};
 pub use pack_inkling2::{Inkling2PackOptions, pack_inkling2_to_onecw};

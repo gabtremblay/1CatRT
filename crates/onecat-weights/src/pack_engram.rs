@@ -70,31 +70,12 @@ pub struct EngramPackStats {
 pub fn pack_engram_sidecars(opts: &EngramPackOptions) -> Result<EngramPackStats> {
     reject_same_output_dir(&opts.model_dir, &opts.out_dir)?;
     let src = SafetensorsSource::open(&opts.model_dir)?;
-    let layers = resolve_layers(&opts.model_dir, &opts.layers)?;
+    let layers = resolve_engram_layers(&opts.model_dir, &opts.layers)?;
     fs::create_dir_all(&opts.out_dir)
         .with_context(|| format!("cannot create {}", opts.out_dir.display()))?;
     reject_same_output_dir(&opts.model_dir, &opts.out_dir)?;
 
-    copy_tensors_to_safetensors(
-        &src,
-        &HASH_TENSORS,
-        &opts.out_dir.join("engram_hash.safetensors"),
-        "the Engram hash sidecar",
-    )?;
-    let small: Vec<String> = layers
-        .iter()
-        .flat_map(|l| {
-            ["q_weight", "k_weight", "wkv.weight", "wkv.scale"]
-                .map(|t| format!("layers.{l}.engram.{t}"))
-        })
-        .collect();
-    let small_refs: Vec<&str> = small.iter().map(String::as_str).collect();
-    copy_tensors_to_safetensors(
-        &src,
-        &small_refs,
-        &opts.out_dir.join("engram_small.safetensors"),
-        "the Engram small-weights sidecar",
-    )?;
+    copy_engram_sidecar_safetensors(&src, &layers, &opts.out_dir)?;
 
     let mut stats = Vec::with_capacity(layers.len());
     for &layer in &layers {
@@ -111,7 +92,35 @@ pub fn pack_engram_sidecars(opts: &EngramPackOptions) -> Result<EngramPackStats>
     })
 }
 
-fn resolve_layers(model_dir: &Path, override_layers: &[usize]) -> Result<Vec<usize>> {
+/// Copies `engram_hash.safetensors` and `engram_small.safetensors` verbatim from `src` into `out_dir`.
+pub fn copy_engram_sidecar_safetensors(
+    src: &SafetensorsSource,
+    layers: &[usize],
+    out_dir: &Path,
+) -> Result<()> {
+    copy_tensors_to_safetensors(
+        src,
+        &HASH_TENSORS,
+        &out_dir.join("engram_hash.safetensors"),
+        "the Engram hash sidecar",
+    )?;
+    let small: Vec<String> = layers
+        .iter()
+        .flat_map(|l| {
+            ["q_weight", "k_weight", "wkv.weight", "wkv.scale"]
+                .map(|t| format!("layers.{l}.engram.{t}"))
+        })
+        .collect();
+    let small_refs: Vec<&str> = small.iter().map(String::as_str).collect();
+    copy_tensors_to_safetensors(
+        src,
+        &small_refs,
+        &out_dir.join("engram_small.safetensors"),
+        "the Engram small-weights sidecar",
+    )
+}
+
+pub fn resolve_engram_layers(model_dir: &Path, override_layers: &[usize]) -> Result<Vec<usize>> {
     if !override_layers.is_empty() {
         if override_layers.iter().any(|&l| l > 99) {
             bail!("engram layer id {override_layers:?} exceeds the two-digit file name range");
@@ -386,6 +395,13 @@ const CRC32_IEEE_TABLE: [u32; 256] = {
     }
     table
 };
+
+/// Computes standard IEEE 802.3 CRC-32 (identical to `zlib.crc32`).
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = Crc32Ieee::new();
+    crc.update(bytes);
+    crc.finish()
+}
 
 /// IEEE 802.3 CRC-32 (reflected, poly 0xEDB88320, init/xorout 0xFFFFFFFF) — the same
 /// function as Python's `zlib.crc32`, matching the V1 repacker's recorded values.

@@ -9,6 +9,7 @@ mod cache_cmd;
 mod cli_args;
 mod doctor;
 mod engram_cmd;
+mod engram_mflashkv_pack;
 mod image;
 mod preflight;
 mod verify_ci;
@@ -37,7 +38,7 @@ use crate::cli_args::{
     resolve_bench_max_context, resolve_explicit_or_auto_concurrency,
 };
 use crate::doctor::run_doctor;
-use crate::engram_cmd::run_engram;
+use crate::engram_cmd::{EngramCliArgs, run_engram};
 use crate::preflight::{
     PreflightInput, preflight_model_and_overlays, resolve_preflight_plan_with_scheduler,
 };
@@ -69,7 +70,26 @@ async fn main() -> Result<()> {
             out,
             layers,
             no_verify,
-        } => run_engram(&model, &out, &layers, no_verify),
+            mflashkv_device,
+            mflashkv_lba_file,
+            mflashkv_base_lba,
+            mflashkv_gpu,
+            mflashkv_target_index,
+            mflashkv_qid,
+            mflashkv_chunk_lbas,
+        } => run_engram(EngramCliArgs {
+            model,
+            out,
+            layers,
+            verify: !no_verify,
+            mflashkv_device,
+            mflashkv_lba_file,
+            mflashkv_base_lba,
+            mflashkv_gpu,
+            mflashkv_target_index,
+            mflashkv_qid,
+            mflashkv_chunk_lbas,
+        }),
         Commands::Pack {
             model,
             out,

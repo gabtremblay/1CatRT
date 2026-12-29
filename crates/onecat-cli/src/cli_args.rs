@@ -242,8 +242,10 @@ pub(crate) enum Commands {
     },
 
     /// Generate the DeepSeek-V4.1 Engram sidecar set (engram_hash / engram_small safetensors
-    /// and per-layer `engram-XX.rows` + `.json`) from a HuggingFace checkpoint (#1887).
+    /// and per-layer `engram-XX.rows` + `.json`) or pack directly onto raw MFlashKV NVMe (#1887).
     Engram {
+        /// HuggingFace checkpoint directory (or existing POSIX `engram-XX.rows` sidecar directory
+        /// when packing to MFlashKV raw NVMe).
         #[arg(long)]
         model: PathBuf,
         #[arg(long)]
@@ -254,6 +256,29 @@ pub(crate) enum Commands {
         /// Skip the rows read-back CRC verification after writing.
         #[arg(long)]
         no_verify: bool,
+        /// Pack Engram tables directly onto a raw MFlashKV NVMe device (e.g. `/dev/mflashkv_target`)
+        /// via `libmflashkv_bridge.so`, writing `engram_nvme_manifest.json` into `--out`.
+        #[arg(long, conflicts_with = "mflashkv_lba_file")]
+        mflashkv_device: Option<String>,
+        /// Pack Engram tables into a flat 4 KiB LBA image file using the exact MFlashKV layout
+        /// (for dry runs or `ONECAT_ENGRAM_MFLASHKV_LBA_FILE` testing without raw NVMe hardware).
+        #[arg(long, conflicts_with = "mflashkv_device")]
+        mflashkv_lba_file: Option<PathBuf>,
+        /// Starting 4 KiB LBA for Partition B Engram on raw NVMe (default: 16,777,216 = 64 GiB).
+        #[arg(long, default_value_t = 16_777_216)]
+        mflashkv_base_lba: u64,
+        /// CUDA GPU index owning the MFlashKV queue during packing (default: 0).
+        #[arg(long, default_value_t = 0)]
+        mflashkv_gpu: i32,
+        /// MFlashKV target controller index (default: 0).
+        #[arg(long, default_value_t = 0)]
+        mflashkv_target_index: u32,
+        /// MFlashKV NVMe queue ID used during packing (default: 1).
+        #[arg(long, default_value_t = 1)]
+        mflashkv_qid: u32,
+        /// Number of 4 KiB LBAs written per batch during MFlashKV packing (default: 16,384 = 64 MiB).
+        #[arg(long, default_value_t = 16_384)]
+        mflashkv_chunk_lbas: u32,
     },
 
     /// Pack a HuggingFace Safetensors directory or GGUF file into `.1cw` v1 rank files (pure Rust).

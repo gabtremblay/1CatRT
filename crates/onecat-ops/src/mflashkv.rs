@@ -24,6 +24,10 @@ pub use onecat_sys::mflashkv::{MFLASHKV_LBA_BYTES, MFlashKvGatherStats, MFlashKv
 /// read-only weight/Engram partitions and must NEVER be overwritten.
 pub const MIN_SAFE_COLD_KV_BASE_LBA: u64 = 68_157_440;
 
+/// Hard LBA floor for packing read-only Partition B Engram tables (`64 GiB`).
+/// LBAs `0..16,777,215` (Partition A) are reserved and must never be overwritten by Engram packing.
+pub const MIN_SAFE_ENGRAM_BASE_LBA: u64 = 16_777_216;
+
 #[derive(Debug, Clone)]
 pub struct MFlashKvOpenParams {
     pub gpu: i32,
@@ -92,6 +96,59 @@ impl MFlashKvClient {
         Ok(Self {
             inner: ClientInner::Bridge(Mutex::new(handle)),
             min_write_lba: params.min_write_lba.max(MIN_SAFE_COLD_KV_BASE_LBA),
+        })
+    }
+
+    /// Opens a live MFlashKV raw NVMe queue specifically for offline Partition B Engram packing.
+    /// Enforces `base_lba >= MIN_SAFE_ENGRAM_BASE_LBA` (64 GiB) so Partition A is never overwritten.
+    pub fn open_bridge_for_engram_pack(params: &MFlashKvOpenParams, base_lba: u64) -> Result<Self> {
+        ensure!(
+            base_lba >= MIN_SAFE_ENGRAM_BASE_LBA,
+            "refusing Engram pack at base_lba={base_lba} < {MIN_SAFE_ENGRAM_BASE_LBA} \
+             (protects 64 GiB Partition A)"
+        );
+        let handle = MFlashKvHandle::open(
+            params.gpu,
+            params.target_index,
+            params.qid,
+            &params.device_path,
+            params.chunk_blocks,
+            params.explicit_lib_path.as_deref(),
+        )
+        .map_err(|e| anyhow!(e))?;
+        Ok(Self {
+            inner: ClientInner::Bridge(Mutex::new(handle)),
+            min_write_lba: base_lba,
+        })
+    }
+
+    /// Creates (or truncates) a local flat LBA image file for offline Engram packing or testing.
+    pub fn create_file_fallback(
+        path: &Path,
+        file_base_lba: u64,
+        min_write_lba: u64,
+    ) -> Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create parent dir for {}", path.display()))?;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .with_context(|| format!("failed to create LBA image file {}", path.display()))?;
+        Ok(Self {
+            inner: ClientInner::FileFallback {
+                file,
+                file_base_lba,
+                block_count: u64::MAX,
+                writable: true,
+            },
+            min_write_lba,
         })
     }
 

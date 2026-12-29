@@ -10,6 +10,7 @@
 - [MiniMax-H3-Image INT8 and NVFP4](h3-image.md) covers the native text-to-image CLI, weight checks and two- or four-GPU execution.
 - **[README (English)](../README.md)** · **[中文 README](../README.zh-CN.md)** — Quick start, capabilities, verification status matrix, and packaging.
 - **[SM70 (Tesla V100) Deployment Guide](sm70_deployment_guide.md)** — Production serving with `onecat`, Docker, multi-node `PP4×TP4`, Engram/DSpark sidecars, and 1Cat Studio integration.
+- **[Raw NVMe Engram & Cold KV Guide (MFlashKV)](mflashkv-raw-nvme.md)** — Dedicating a spare NVMe SSD (`/dev/mflashkv_target`) for DeepSeek-V4.1 Engram tables (Partition B) and GPU-Direct Cold KV (Partition C) with `onecat engram --mflashkv-device`.
 - **[Release Notes (2.3.0)](../RELEASE.md)** — What's new in 2.3.0, migration from V1 (`v1.6.1`), upgrade, and rollback procedures.
 - **[Security Policy](../SECURITY.md)** — Private vulnerability reporting, V2 threat model, and API/media hardening.
 
