@@ -60,30 +60,6 @@ fn configured_yoco_tail_rows() -> usize {
 }
 
 impl DeepseekV41Rank {
-    /// Warms up Stage 3's 1-hop (TP4) or 2-hop dual-island (TP8) NVLink P2P-LL top1x handle
-    /// before any CUDA Graph capture so verify graphs and persistent Markov use lock-free top1x.
-    pub fn ensure_lm_head_p2p_ll_ready(&self, comm: Option<&Comm>) -> Result<bool> {
-        if !self.is_last_stage() || !self.lm_head.is_sharded() || !matches!(self.tp_size, 4 | 8) {
-            return Ok(false);
-        }
-        Ok(self.lm_head.ensure_p2p_ll_ready(comm, false)?.is_some())
-    }
-
-    /// Returns the in-graph verify token buffer when final-stage Verify CUDA Graphs already fused
-    /// `local_argmax_fp16 + p2p_ll_top1x` directly into `d_verify_tokens`.
-    #[inline]
-    pub fn verify_tokens_buf(&self) -> Option<&onecat_ops::DeviceBuffer> {
-        if self.is_last_stage()
-            && self.lm_head.is_sharded()
-            && matches!(self.tp_size, 4 | 8)
-            && self.lm_head.p2p_ll_handle().is_some()
-        {
-            Some(&self.lm_head.d_verify_tokens)
-        } else {
-            None
-        }
-    }
-
     /// Same as `prepare_graph_replay` but launches CPU/IB-peer Engram row gathering asynchronously
     /// so PP stages overlap Engram fetch with `step_io` H2D and upstream IB recv; caller MUST
     /// invoke `finish_engram_upload(stream)` right before `graph_cache.launch`.
@@ -95,6 +71,9 @@ impl DeepseekV41Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.step_image_runs.clear();
+        if let Some(dv) = self.dsv41_vision.as_mut() {
+            dv.clear_prepared();
+        }
         self.reset_c2_slots(&input.reset_state_slots, stream)?;
         self.prepare_engram_rows(input, bucket_size, true, stream)?;
         self.prepare_exl3_for_step(bucket_size, stream)?;
@@ -361,6 +340,10 @@ impl DeepseekV41Rank {
             && num_tokens > (self.hc_sp_max_rows as i32)
             && comm.is_some();
 
+        let num_layers = self.layers.len();
+        let end_clamped = end_li.min(num_layers);
+        let mut attn_mhc_precomputed = false;
+        let mut egress_hidden_packed = false;
         // 1. Stage ingress: Stage 0 embeds into FP32 4-stream mHC + pre=[1,0,0,0];
         //    Stages > 0 unpack upstream PP transfer + ingest mirrored KV/index rows.
         if do_ingress {
@@ -375,28 +358,13 @@ impl DeepseekV41Rank {
                     stream,
                 )?;
                 if let Some(dv) = self.dsv41_vision.as_mut() {
-                    let staged = self.step_io.take_staged_vision_inputs();
-                    if !staged.is_empty() {
-                        let work: Vec<onecat_vision::deepseek_vit::DeepseekV41VisionWork<'_>> =
-                            staged
-                                .iter()
-                                .map(|vi| onecat_vision::deepseek_vit::DeepseekV41VisionWork {
-                                    image: &vi.image,
-                                    content_hash: vi.content_hash,
-                                    step_token_positions: &vi.step_token_positions,
-                                })
-                                .collect();
-                        dv.encode_and_scatter(
-                            sess,
-                            &work,
-                            DeviceMutPtr::from_buf(&self.d_block_in),
-                            num_tokens,
-                            stream,
-                        )?;
-                    }
+                    let _ = dv.scatter_prepared(
+                        DeviceMutPtr::from_buf(&self.d_block_in),
+                        num_tokens,
+                        stream,
+                    )?;
                 } else {
-                    self.step_io.encode_and_scatter_vision(
-                        sess,
+                    self.step_io.scatter_prepared_vision(
                         DeviceMutPtr::from_buf(&self.d_block_in),
                         num_tokens,
                         stream,
@@ -415,19 +383,22 @@ impl DeepseekV41Rank {
                     )?;
                 }
             } else {
-                self.unpack_pp_ingress(
-                    comm,
+                let fuse_l0 = start_li == 0
+                    && end_clamped > 0
+                    && self.layers[0].engram.is_none()
+                    && !(37..=39).contains(&self.layers[0].global_id);
+                attn_mhc_precomputed = self.unpack_pp_ingress(
                     num_tokens,
                     max_blocks_per_seq,
                     hidden_fp32_bytes,
                     pre_bytes,
+                    fuse_l0,
                     stream,
                 )?;
             }
         }
 
         // `d_pre_a` holds the delayed pre-mix entering each layer (initially [1,0,0,0] or received).
-        let mut attn_mhc_precomputed = false;
         let mut final_collapsed = false;
         let mut precompact_valid_ratio = -1i32;
         let mut mode_a_compacted = false;
@@ -637,20 +608,15 @@ impl DeepseekV41Rank {
                 )?;
                 attn_mhc_precomputed = false;
             } else {
-                ops_mhc::hc_expand_fp32(
-                    &OnecatHcCollapseExpandDesc {
-                        block_out: self.d_block_out_fp32.as_ptr(),
-                        hidden_inout_fp32: DeviceMutPtr::from_buf(&self.d_hidden_fp32)
-                            .as_typed_mut_ptr::<f32>(),
-                        post_fp32: DevicePtr::from_buf(&self.d_post_fp32).as_typed_ptr::<f32>(),
-                        comb_fp32: DevicePtr::from_buf(&self.d_comb_fp32).as_typed_ptr::<f32>(),
-                        num_tokens: cur_num_tokens,
-                        hidden_size: self.hidden_size,
-                        block_out_fp32: true,
-                        ..Default::default()
-                    },
-                    stream,
-                )?;
+                let pp_exit = !self.is_last_stage()
+                    && do_egress
+                    && li + 1 == end_clamped
+                    && end_clamped == num_layers
+                    && self.pp_size > 1
+                    && self.hc_count == 4
+                    && !self.d_pp_send.is_empty();
+                egress_hidden_packed =
+                    self.finish_layer_expand_or_pp_pack(cur_num_tokens, pp_exit, stream)?;
                 attn_mhc_precomputed = false;
             }
 
@@ -688,7 +654,13 @@ impl DeepseekV41Rank {
 
         // 2. Stage egress: non-last PP stage packs boundary payload into `d_pp_send` (rank 0 sends).
         if !self.is_last_stage() {
-            self.pack_pp_egress(cur_num_tokens, hidden_fp32_bytes, pre_bytes, stream)?;
+            self.pack_pp_egress(
+                cur_num_tokens,
+                hidden_fp32_bytes,
+                pre_bytes,
+                egress_hidden_packed,
+                stream,
+            )?;
             return Ok(ForwardOutcome::Completed(ptr::null()));
         }
 

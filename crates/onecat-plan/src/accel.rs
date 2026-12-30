@@ -407,7 +407,7 @@ fn resolve_gemm(
             if config.repack_qpn2_on_load {
                 AccelDecision::active(
                     GemmAccelPolicy::Wna16QpnHmma,
-                    format!("SM70 WNA16 ({q}) QPN HMMA884 decode + cuBLASLt FP16 prefill"),
+                    format!("{a} WNA16 ({q}) QPN decode + cuBLASLt FP16 prefill"),
                 )
             } else {
                 AccelDecision::fallback(
@@ -484,7 +484,7 @@ fn resolve_moe(model_cfg: &ModelConfig, ctx: &AccelContext) -> AccelDecision<Moe
             let q = model_cfg.quant_scheme.as_str();
             AccelDecision::active(
                 MoeAccelPolicy::MoeWna16Hmma,
-                format!("SM70 fused WNA16 ({q}) HMMA MoE ({e}E top-{k})"),
+                format!("{a} fused WNA16 ({q}) MoE ({e}E top-{k})"),
             )
         }
         (_, QuantScheme::GgufNative) => AccelDecision::active(
@@ -691,13 +691,13 @@ fn resolve_lm_head_top1(
             ),
         )
     } else if ctx.vocab_sharded || config.tp_size == 1 {
-        let reason = if config.tp_size == 1 {
+        let tp = config.tp_size;
+        let reason = if tp == 1 {
             "single-GPU device argmax over local logits".to_string()
+        } else if ctx.is_native && matches!(tp, 2 | 4) {
+            format!("TP{tp} 1-RTT PCIe top1x argmax (fenced local P2P/host-mapped)")
         } else {
-            format!(
-                "TP{} local_argmax + AllGather + reduce_local_argmax (no TP2/4 NVLink P2P-LL)",
-                config.tp_size
-            )
+            format!("TP{tp} local_argmax + AllGather + reduce_local_argmax")
         };
         AccelDecision::active(LmHeadTop1Policy::DeviceArgmax, reason)
     } else {
@@ -727,13 +727,10 @@ fn resolve_comm(
     }
     if !ctx.nvlink_full_mesh {
         if ctx.is_native {
-            return AccelDecision::active(
-                CommAccelPolicy::PcieLl,
-                format!(
-                    "SM70 PCIe TP{} LL collectives (NVLink full-mesh absent; probe direct P2P at startup, fall back to host mapping)",
-                    config.tp_size
-                ),
+            let msg = format!(
+                "{a} PCIe TP{tp} unified collectives (direct P2P DMA or host mapping Copy-Engine + fused M<=128)"
             );
+            return AccelDecision::active(CommAccelPolicy::PcieLl, msg);
         }
         return AccelDecision::fallback(
             CommAccelPolicy::NcclRing,
@@ -772,7 +769,7 @@ fn resolve_comm(
         };
         return AccelDecision::active(
             CommAccelPolicy::P2pLl1Rtt,
-            format!("SM70 NVLink TP4 1-RTT zero-barrier P2P-LL collectives{pp_note}"),
+            format!("{a} NVLink TP4 1-RTT zero-barrier P2P-LL collectives{pp_note}"),
         );
     }
     if ctx.is_native {

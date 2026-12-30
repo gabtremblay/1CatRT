@@ -3,15 +3,14 @@
 // 1Cat-vLLM 2.0.0 — Local TP4 PP Stage Worker Pool, Dedicated IB Streams & Async Recv Queue.
 
 use std::collections::VecDeque;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Barrier, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use onecat_models::deepseek_v41::{
-    DSPARK_VERIFY_K, DsparkDraftTicket, PP_RING_SLOTS, PdStageKvView,
-};
+use onecat_models::deepseek_v41::{DSPARK_VERIFY_K, PdStageKvView};
+use onecat_models::{DraftTicket, PP_RING_SLOTS};
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, Event, ONECAT_NCCL_ID_BYTES, PinnedBuf, Session, Stream,
     stream_sync,
@@ -23,15 +22,19 @@ use tracing::info;
 use crate::request::TokenLogprobInfo;
 
 use super::adaptive_verify::resolve_step_graph_and_xfer;
-use super::glm_loop_async::{GlmLoopAsyncState, GlmRecvPlanBus, GlmRecvPlanner};
-use super::glm_loop_step::{execute_pp_stage_runner_step, init_pp_stage_runner};
+use super::ib_gate::{
+    PpGateInit, PpIbSendGateShared, PpIbSendGateWorker, establish_pp_gate_links,
+    should_gate_prefill_ib,
+};
 use super::ib_ring::{
     PpIbRecvShared, PpIbRecvWorker, PpRingSlotTracker, create_pp_link_comms, create_pp_loop_comm,
 };
+use super::looped_pp_async::{LoopedPpAsyncState, LoopedRecvPlanBus, LoopedRecvPlanner};
+use super::looped_pp_step::{execute_pp_stage_runner_step, init_pp_stage_runner};
 use super::pd_xfer::PdStageXferPool;
 use super::radix_sync::StageRadixReplica;
 use super::stage_cmd_bus::{StageCmdBus, StageRankCmd};
-use super::stage_worker_init::locate_dspark_dir;
+use super::stage_worker_init::{build_stage_ready_report, locate_dspark_dir};
 use super::wire::{PpWireFrame, StageReadyReport, StageStepReply};
 
 pub(super) type RecvRingInfo = ([DeviceMutPtr; PP_RING_SLOTS], DeviceMutPtr, usize, usize);
@@ -48,6 +51,7 @@ pub(super) struct StageRankInit {
     pub(super) usable_kv_blocks: usize,
     pub(super) usable_gdn_slots: usize,
     pub(super) num_prefix_slots: usize,
+    pub(super) l2_state_slots: usize,
     pub(super) graph_max_kv_len: i32,
     pub(super) recv_ring_info: Option<RecvRingInfo>,
     pub(super) pd_kv_view: Option<PdStageKvView>,
@@ -100,11 +104,11 @@ pub(super) struct StageAsyncState {
     pub(super) radix_replica: StageRadixReplica,
     pub(super) loop_stash: Option<(Arc<PpWireFrame>, usize)>,
     pub(super) loop_next_bank: usize,
-    pub(super) glm_async: Option<GlmLoopAsyncState>,
+    pub(super) looped_async: Option<LoopedPpAsyncState>,
 }
 
 impl StageAsyncState {
-    fn new(sess: &Session, is_glm_loop: bool) -> Result<Self> {
+    fn new(sess: &Session, is_looped_pp: bool) -> Result<Self> {
         Ok(Self {
             ev_prep_done: Event::new(sess, false)?,
             ev_verify_done: Event::new(sess, false)?,
@@ -116,8 +120,8 @@ impl StageAsyncState {
             radix_replica: StageRadixReplica::default(),
             loop_stash: None,
             loop_next_bank: 0,
-            glm_async: is_glm_loop
-                .then(|| GlmLoopAsyncState::new(sess))
+            looped_async: is_looped_pp
+                .then(|| LoopedPpAsyncState::new(sess))
                 .transpose()?,
         })
     }
@@ -132,12 +136,12 @@ pub(super) enum StageRankReply {
         accepted_counts: Vec<i32>,
         accepted_tokens: Vec<i32>,
         logprobs: Vec<Option<TokenLogprobInfo>>,
-        ticket: DsparkDraftTicket,
+        ticket: DraftTicket,
     },
     PendingVerifyDsparkGreedy {
         verify_k: usize,
         input_token_ids: Vec<i32>,
-        ticket: DsparkDraftTicket,
+        ticket: DraftTicket,
     },
 }
 
@@ -243,7 +247,8 @@ struct StageRankSpawn {
     pp_send_stream: Option<Stream>,
     pp_loop_stream: Option<Stream>,
     ib_recv_shared: Option<Arc<PpIbRecvShared>>,
-    glm_recv_bus: Option<Arc<GlmRecvPlanBus>>,
+    ib_send_gate: Option<Arc<PpIbSendGateShared>>,
+    looped_recv_bus: Option<Arc<LoopedRecvPlanBus>>,
     config: EngineConfig,
     dspark_dir: Option<std::path::PathBuf>,
     model_cfg: ModelConfig,
@@ -251,6 +256,7 @@ struct StageRankSpawn {
     tp_barrier: Arc<Barrier>,
     graph_abort: Arc<AtomicBool>,
     recv_ok: Arc<AtomicBool>,
+    lockstep_failed_gen: Arc<AtomicU64>,
     init_tx: std_mpsc::Sender<Result<StageRankInit>>,
     cmd_bus: Arc<StageCmdBus>,
     done_tx: std_mpsc::Sender<RankDone>,
@@ -261,8 +267,10 @@ pub(super) struct LocalPpStagePool {
     collector: Option<StageReplyCollector>,
     ib_recv_worker: Option<PpIbRecvWorker>,
     ib_recv_shared: Option<Arc<PpIbRecvShared>>,
-    glm_recv_planner: Option<GlmRecvPlanner>,
-    glm_recv_bus: Option<Arc<GlmRecvPlanBus>>,
+    ib_send_gate_worker: Option<PpIbSendGateWorker>,
+    ib_send_gate_shared: Option<Arc<PpIbSendGateShared>>,
+    looped_recv_planner: Option<LoopedRecvPlanner>,
+    looped_recv_bus: Option<Arc<LoopedRecvPlanBus>>,
     pd_xfer_pool: Option<Arc<PdStageXferPool>>,
     recv_bytes_per_tok: usize,
     recv_async_slot_bytes: usize,
@@ -279,6 +287,7 @@ impl LocalPpStagePool {
         model_cfg: &ModelConfig,
         plan: &SM70ExecutionPlan,
         link_uids: &[[u8; ONECAT_NCCL_ID_BYTES]],
+        gate_init: PpGateInit,
         t_boot: Instant,
     ) -> Result<Self> {
         if !model_cfg.family.supports_pipeline_parallel() {
@@ -333,7 +342,7 @@ impl LocalPpStagePool {
         );
         let pp_recv_stream = Stream::new(&sessions[0], true)?;
         let pp_send_stream = Stream::new(&sessions[0], true)?;
-        let is_glm_loop = model_cfg.family.uses_looped_pp();
+        let is_looped_pp = model_cfg.family.uses_looped_pp();
         let forward_links = config.pp_size.saturating_sub(1);
         let (pp_recv_comm, pp_send_comm) = create_pp_link_comms(
             &sessions[0],
@@ -343,14 +352,15 @@ impl LocalPpStagePool {
             pp_recv_stream.raw(),
             pp_send_stream.raw(),
         )?;
-        let pp_loop_stream =
-            if is_glm_loop && config.pp_size >= 4 && (config.pp_stage == 1 || config.pp_stage == 2)
-            {
-                Some(Stream::new(&sessions[0], true)?)
-            } else {
-                None
-            };
-        let pp_loop_comm = if is_glm_loop && link_uids.len() > forward_links {
+        let pp_loop_stream = if is_looped_pp
+            && config.pp_size >= 4
+            && (config.pp_stage == 1 || config.pp_stage == 2)
+        {
+            Some(Stream::new(&sessions[0], true)?)
+        } else {
+            None
+        };
+        let pp_loop_comm = if is_looped_pp && link_uids.len() > forward_links {
             let init_stream = pp_loop_stream
                 .as_ref()
                 .map_or(pp_send_stream.raw(), Stream::raw);
@@ -364,6 +374,8 @@ impl LocalPpStagePool {
         } else {
             None
         };
+        let (recv_gate, send_gate_sock) =
+            establish_pp_gate_links(config.pp_stage, config.pp_size, gate_init)?;
         let boot_s = t_boot.elapsed().as_secs_f64();
         info!(
             pp_stage = config.pp_stage,
@@ -371,18 +383,27 @@ impl LocalPpStagePool {
             has_recv = pp_recv_comm.is_some(),
             has_send = pp_send_comm.is_some(),
             has_loop = pp_loop_comm.is_some(),
+            has_recv_gate = recv_gate.is_some(),
+            has_send_gate = send_gate_sock.is_some(),
             "PP full-duplex IB NCCL link communicators ready"
         );
 
         let ib_recv_shared = (config.pp_stage > 0)
             .then(|| PpIbRecvShared::new(&sessions[0]).map(Arc::new))
             .transpose()?;
-        let glm_recv_bus =
-            (is_glm_loop && config.pp_stage > 0).then(|| Arc::new(GlmRecvPlanBus::new(world_size)));
+        let (ib_send_gate_shared, send_gate_rx) = match send_gate_sock.as_ref() {
+            Some(sock) => {
+                let (s, rx) = PpIbSendGateShared::new(&sessions[0], sock)?;
+                (Some(s), Some(rx))
+            }
+            None => (None, None),
+        };
+        let looped_recv_bus = (is_looped_pp && config.pp_stage > 0)
+            .then(|| Arc::new(LoopedRecvPlanBus::new(world_size)));
 
         let mut pp_loop_comms: Vec<Option<Comm>> = (0..world_size).map(|_| None).collect();
         let mut pp_loop_streams: Vec<Option<Stream>> = (0..world_size).map(|_| None).collect();
-        if is_glm_loop {
+        if is_looped_pp {
             pp_loop_comms[0] = pp_loop_comm;
             pp_loop_streams[0] = pp_loop_stream;
         }
@@ -398,6 +419,7 @@ impl LocalPpStagePool {
         let tp_barrier = Arc::new(Barrier::new(world_size));
         let graph_abort = Arc::new(AtomicBool::new(false));
         let recv_ok = Arc::new(AtomicBool::new(true));
+        let lockstep_failed_gen = Arc::new(AtomicU64::new(0));
         let (init_tx, init_rx) = std_mpsc::channel::<Result<StageRankInit>>();
         let cmd_bus = Arc::new(StageCmdBus::new(world_size));
         let (all_done_tx, done_rx) = std_mpsc::channel::<RankDone>();
@@ -415,7 +437,12 @@ impl LocalPpStagePool {
                 pp_send_stream: pp_send_streams.remove(0),
                 pp_loop_stream: pp_loop_streams.remove(0),
                 ib_recv_shared: ib_recv_shared.clone(),
-                glm_recv_bus: glm_recv_bus.clone(),
+                ib_send_gate: if rank == 0 {
+                    ib_send_gate_shared.clone()
+                } else {
+                    None
+                },
+                looped_recv_bus: looped_recv_bus.clone(),
                 config: config.clone(),
                 dspark_dir: dspark_dir.clone(),
                 model_cfg: model_cfg.clone(),
@@ -423,6 +450,7 @@ impl LocalPpStagePool {
                 tp_barrier: Arc::clone(&tp_barrier),
                 graph_abort: Arc::clone(&graph_abort),
                 recv_ok: Arc::clone(&recv_ok),
+                lockstep_failed_gen: Arc::clone(&lockstep_failed_gen),
                 init_tx: init_tx.clone(),
                 cmd_bus: Arc::clone(&cmd_bus),
                 done_tx: all_done_tx.clone(),
@@ -476,6 +504,7 @@ impl LocalPpStagePool {
                 full_ptr,
                 slot_bytes,
                 0,
+                recv_gate,
                 Arc::clone(shared),
             )?)
         } else {
@@ -483,8 +512,22 @@ impl LocalPpStagePool {
             drop(pp_recv_stream);
             None
         };
-        let glm_recv_planner = (is_glm_loop && config.pp_stage > 0).then(|| {
-            GlmRecvPlanner::new(config.pp_stage, recv_bytes_per_tok, recv_async_slot_bytes)
+        let send_gate_parts = (send_gate_sock, ib_send_gate_shared.as_ref(), send_gate_rx);
+        let ib_send_gate_worker = match send_gate_parts {
+            (Some(sock), Some(shared), Some(rx)) => {
+                let bind_sess = (dev0 != 0).then(|| Session::new(dev0)).transpose()?;
+                Some(PpIbSendGateWorker::spawn(
+                    config.pp_stage,
+                    bind_sess,
+                    sock,
+                    Arc::clone(shared),
+                    rx,
+                )?)
+            }
+            _ => None,
+        };
+        let looped_recv_planner = (is_looped_pp && config.pp_stage > 0).then(|| {
+            LoopedRecvPlanner::new(config.pp_stage, recv_bytes_per_tok, recv_async_slot_bytes)
         });
 
         let pd_xfer_pool = if plan.scheduler.pd_role.is_disaggregated() {
@@ -504,55 +547,17 @@ impl LocalPpStagePool {
             None
         };
 
-        let report = StageReadyReport {
-            usable_kv_blocks: reports
-                .iter()
-                .map(|r| r.usable_kv_blocks)
-                .min()
-                .unwrap_or(16),
-            usable_gdn_slots: reports
-                .iter()
-                .map(|r| r.usable_gdn_slots)
-                .min()
-                .unwrap_or(plan.max_concurrency),
-            num_prefix_slots: reports
-                .iter()
-                .map(|r| r.num_prefix_slots)
-                .min()
-                .unwrap_or(0),
-            graph_max_kv_len: reports
-                .iter()
-                .map(|r| r.graph_max_kv_len)
-                .min()
-                .unwrap_or(16384),
-            captured_buckets: reports[0].captured_buckets.clone(),
-            captured_verify_buckets: reports[0].captured_verify_buckets.clone(),
-            captured_verify_shapes: reports[0].captured_verify_shapes.clone(),
-            has_dspark: reports.iter().all(|r| r.has_dspark),
-            boot_s,
-            pread_h2d_s: reports
-                .iter()
-                .map(|r| r.timings.pread_h2d_s)
-                .fold(0.0, f64::max),
-            broadcast_s: reports
-                .iter()
-                .map(|r| r.timings.broadcast_s)
-                .fold(0.0, f64::max),
-            repack_s: reports
-                .iter()
-                .map(|r| r.timings.repack_s)
-                .fold(0.0, f64::max),
-            graph_s: reports.iter().map(|r| r.graph_s).fold(0.0, f64::max),
-            total_file_bytes: reports.iter().map(|r| r.timings.file_bytes_read).sum(),
-        };
+        let report = build_stage_ready_report(&reports, plan.max_concurrency, boot_s);
 
         Ok(Self {
             cmd_bus,
             collector: Some(StageReplyCollector::new(done_rx, world_size)),
             ib_recv_worker,
             ib_recv_shared,
-            glm_recv_planner,
-            glm_recv_bus,
+            ib_send_gate_worker,
+            ib_send_gate_shared,
+            looped_recv_planner,
+            looped_recv_bus,
             pd_xfer_pool,
             recv_bytes_per_tok,
             recv_async_slot_bytes,
@@ -582,6 +587,9 @@ impl LocalPpStagePool {
         if let Some(ref shared) = self.ib_recv_shared {
             shared.abort(msg);
         }
+        if let Some(ref shared) = self.ib_send_gate_shared {
+            shared.abort(msg);
+        }
     }
 
     /// Non-blocking submission: immediately posts upstream IB `ncclRecv` onto `PpIbRecvWorker`
@@ -591,8 +599,8 @@ impl LocalPpStagePool {
         let step_seq = self.next_step_seq;
         self.next_step_seq = self.next_step_seq.wrapping_add(1);
         let async_recv_gen = if let (Some(planner), Some(bus), Some(recv_w)) = (
-            &mut self.glm_recv_planner,
-            &self.glm_recv_bus,
+            &mut self.looped_recv_planner,
+            &self.looped_recv_bus,
             &self.ib_recv_worker,
         ) {
             planner.plan_and_post(step_seq, &frame, &self.report, recv_w, bus)?;
@@ -612,7 +620,7 @@ impl LocalPpStagePool {
             } else {
                 None
             };
-            recv_w.post_recv(step_seq, nbytes, agen)?;
+            recv_w.post_recv(step_seq, nbytes, agen, should_gate_prefill_ib(nbytes))?;
             agen
         } else {
             None
@@ -644,6 +652,9 @@ impl LocalPpStagePool {
         if let Some(mut recv_w) = self.ib_recv_worker.take() {
             recv_w.shutdown();
         }
+        if let Some(mut send_w) = self.ib_send_gate_worker.take() {
+            send_w.shutdown();
+        }
         self.cmd_bus.shutdown();
         for h in self.threads.drain(..) {
             let _ = h.join();
@@ -673,7 +684,7 @@ fn stage_rank_worker_main(sp: StageRankSpawn) {
         &sp.tp_barrier,
         &sp.graph_abort,
     );
-    let (mut runner, graph_cache, mut sampler_bufs, report) = match init_res {
+    let (mut runner, graph_cache, mut sampler_bufs, mut state_slab, report) = match init_res {
         Ok(ok) => ok,
         Err(e) => {
             if let Some(ref shared) = sp.ib_recv_shared {
@@ -703,6 +714,7 @@ fn stage_rank_worker_main(sp: StageRankSpawn) {
     let raw_loop_stream = sp.pp_loop_stream.as_ref().map(Stream::raw);
     let vocab_size = sp.model_cfg.vocab_size as i32;
     let mut next_cmd_seq = 0u64;
+    let mut lockstep_gen = 0u64;
     while let Some(cmd) = sp.cmd_bus.recv(&mut next_cmd_seq) {
         match cmd {
             StageRankCmd::Shutdown => break,
@@ -719,13 +731,17 @@ fn stage_rank_worker_main(sp: StageRankSpawn) {
                     sp.tp_comm.as_ref(),
                     &graph_cache,
                     &mut sampler_bufs,
+                    &mut state_slab,
                     &mut async_state,
                     &sp.tp_barrier,
                     &sp.recv_ok,
+                    &sp.lockstep_failed_gen,
+                    &mut lockstep_gen,
                     step_seq,
                     async_recv_gen,
                     sp.ib_recv_shared.as_deref(),
-                    sp.glm_recv_bus.as_deref(),
+                    sp.ib_send_gate.as_deref(),
+                    sp.looped_recv_bus.as_deref(),
                     &frame,
                     vocab_size,
                     stream,

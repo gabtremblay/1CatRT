@@ -8,7 +8,8 @@ use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, GraphCache, OnecatStream, PinnedBuf, Session, device_query,
+    Comm, DeviceBuffer, DeviceMutPtr, GraphCache, OnecatStream, PinnedBuf, Session,
+    device_free_vram,
 };
 use onecat_plan::model_config::ModelSources;
 use onecat_plan::{AccelDecision, SM70ExecutionPlan, SpecAccelPolicy};
@@ -255,14 +256,14 @@ pub(super) fn alloc_dsv41_state_rings(
     num_c2_states: usize,
     stream: OnecatStream,
 ) -> Result<(usize, Vec<DeviceBuffer>, Vec<DeviceBuffer>)> {
-    let pre_ring_info = device_query(sess.device_id())?;
+    let pre_ring_free_vram = device_free_vram(sess.device_id())?;
     let has_env_override = std::env::var("ONECAT_PREFIX_SNAPSHOT_SLOTS")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .is_some();
     let prefix_vram = if is_exl3_hybrid {
         exl3_hybrid_prefix_vram_cap(
-            pre_ring_info.free_vram_bytes,
+            pre_ring_free_vram,
             headroom_bytes,
             active_state_slots,
             num_layers,
@@ -270,12 +271,13 @@ pub(super) fn alloc_dsv41_state_rings(
             has_env_override,
         )
     } else {
-        pre_ring_info.free_vram_bytes
+        pre_ring_free_vram
     };
     let num_prefix_slots = super::types::resolve_dsv41_prefix_snapshot_slots(
         plan.enable_prefix_cache && plan.scheduler.pd_role != onecat_plan::PdRole::Decode,
         prefix_vram,
         headroom_bytes,
+        0,
         active_state_slots,
         num_layers,
         num_c2_states,
@@ -306,9 +308,7 @@ pub(super) fn compute_dsv41_kv_blocks(
         .iter()
         .map(|&r| ((block_size / r.max(1)) as usize) * (512 + 8 * 4 + 128 + 2 * 4))
         .sum();
-    let avail = device_query(sess.device_id())?
-        .free_vram_bytes
-        .saturating_sub(headroom_bytes);
+    let avail = device_free_vram(sess.device_id())?.saturating_sub(headroom_bytes);
     let max_safe_phys = (avail as usize)
         .checked_div(bytes_per_phys)
         .unwrap_or(65_536);

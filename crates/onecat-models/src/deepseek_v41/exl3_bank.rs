@@ -13,7 +13,7 @@ use onecat_ops::moe_exl3::{
 };
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, HostPtr, OnecatStream, PinnedBuf, Session,
-    Stream, device_query,
+    Stream, device_free_vram,
 };
 use onecat_weights::{Exl3SlabLayout, h128_tp_bounds};
 use tracing::info;
@@ -457,8 +457,7 @@ impl Exl3TieredBank {
         let max_k2 = layer_k2.iter().copied().max().unwrap_or(6);
         let max_layout = Exl3SlabLayout::compute(max_k2, num_suh_projs, hidden_size, inter_local)?;
 
-        let dev_info = device_query(sess.device_id())?;
-        let free_vram_before = dev_info.free_vram_bytes as usize;
+        let free_vram_before = device_free_vram(sess.device_id())? as usize;
         let freq_path = super::exl3_loader::resolve_exl3_freq_path(model_dir);
         let solved = super::exl3_loader::solve_exl3_tier_plan_converged(
             sess,
@@ -659,7 +658,7 @@ impl Exl3TieredBank {
         let h_cpu_out_fp32 = PinnedBuf::<f32>::zeroed(max_step_tokens * hidden_size)?;
 
         ops_mem::stream_sync(stream)?;
-        let free_vram_after = device_query(sess.device_id())?.free_vram_bytes as usize;
+        let free_vram_after = device_free_vram(sess.device_id())? as usize;
         let total_hot: usize = layers.iter().map(|l| l.n_hot).sum();
         let total_cold: usize = layers.iter().map(|l| l.n_cold).sum();
         let pinned_layers = layers.iter().filter(|l| l.cold_slabs.is_pinned()).count();

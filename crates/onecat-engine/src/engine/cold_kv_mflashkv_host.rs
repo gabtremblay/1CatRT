@@ -123,6 +123,7 @@ impl RankHiCacheHost {
         model_cfg: &ModelConfig,
         runner: &mut dyn ModelRunner,
         shared_registry: Option<&SharedHostKvRegistry>,
+        state_tier: bool,
         stream: OnecatStream,
     ) -> Result<Option<Self>> {
         if let Some(mf) =
@@ -138,6 +139,7 @@ impl RankHiCacheHost {
             model_cfg,
             runner,
             shared_registry,
+            state_tier,
             stream,
         )?
         .map(|ram| Self::Ram(Box::new(ram))))

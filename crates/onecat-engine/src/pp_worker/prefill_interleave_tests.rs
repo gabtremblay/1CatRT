@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.3.1 — Unit tests for GLM-5.4 Loop-PP4 Interleaved Prefill Pipelining.
+// 1Cat-vLLM 2.3.1 — Unit tests for Looped PP4 Interleaved Prefill Pipelining.
 
 use std::collections::VecDeque;
 
 use anyhow::Result;
 
-use super::super::glm_loop_async::{GlmForwardRecvTicket, GlmRecvPlanner};
+use super::super::looped_pp_async::{LoopedForwardRecvTicket, LoopedRecvPlanner};
 use super::super::prefill_pipe::{
-    build_prefill_sub_step, next_prefill_frame_mode, plan_prefill_sub_chunks,
-    prefill_interleave_enabled, prefill_max_in_flight, prefill_should_split_balanced,
-    prefill_step_conflicts_with_in_flight,
+    PrefillSplitPolicy, build_prefill_sub_step, next_prefill_frame_mode, plan_prefill_sub_chunks,
+    plan_prefill_sub_chunks_with_policy, prefill_interleave_enabled, prefill_max_in_flight,
+    prefill_should_split_balanced, prefill_split_policy, prefill_step_conflicts_with_in_flight,
 };
 use super::super::wire::{
     STEP_LOOP_OP_BOTH, STEP_LOOP_OP_FLUSH_B, STEP_LOOP_OP_INTERLEAVE, STEP_LOOP_OP_MASK,
@@ -271,16 +271,16 @@ fn standalone_short_single_4k_split_interleave_and_single_chunk_fast_path() {
 }
 
 #[test]
-fn glm_recv_planner_eager_prefill_defers_stage2_pass_b_and_keeps_decode_async() -> Result<()> {
-    fn tk(o: Option<GlmForwardRecvTicket>) -> Option<(u64, Option<u64>, i32)> {
+fn looped_recv_planner_eager_prefill_defers_stage2_pass_b_and_keeps_decode_async() -> Result<()> {
+    fn tk(o: Option<LoopedForwardRecvTicket>) -> Option<(u64, Option<u64>, i32)> {
         o.map(|t| (t.recv_seq, t.async_gen, t.xfer_tokens))
     }
     let bpt_s1 = 6144 * 2;
     let bpt_s2 = 6144 * 4 + 4 + 2048 * 4;
     let bpt_s3 = 6144 * 6;
-    let mut p1 = GlmRecvPlanner::new(1, bpt_s1, 4096 * bpt_s1);
-    let mut p2 = GlmRecvPlanner::new(2, bpt_s2, 4096 * bpt_s2);
-    let mut p3 = GlmRecvPlanner::new(3, bpt_s3, 4096 * bpt_s3);
+    let mut p1 = LoopedRecvPlanner::new(1, bpt_s1, 4096 * bpt_s1);
+    let mut p2 = LoopedRecvPlanner::new(2, bpt_s2, 4096 * bpt_s2);
+    let mut p3 = LoopedRecvPlanner::new(3, bpt_s3, 4096 * bpt_s3);
 
     // 1. Eager 4-chunk prefill (`is_graph = false`): PASS_A_ONLY(1024) -> INTERLEAVE(2048) ->
     //    INTERLEAVE(4096) -> INTERLEAVE(512) -> FLUSH_B.
@@ -699,39 +699,70 @@ fn split_sub_step_metadata_preserves_prefix_state_and_penalties() {
 }
 
 #[test]
-fn non_looped_pp4_preserves_legacy_splitting_and_both_mode() {
+fn non_looped_pp4_standalone_balanced_and_streamed_whole() {
+    use PrefillSplitPolicy::{Balanced, Whole};
+
     let interleave = prefill_interleave_enabled(false, 4);
     assert!(!interleave);
+    assert_eq!(prefill_max_in_flight(false, 4), 5);
+    let plan_pol = |len: usize, is_out: bool, pol: PrefillSplitPolicy| {
+        plan_prefill_sub_chunks_with_policy(&[0, len as i32], is_out, pol, 4, 4096)
+    };
+    let lens_of = |p: &[super::super::prefill_pipe::PrefillSubChunk]| -> Vec<usize> {
+        p.iter().map(|c| c.range.len()).collect()
+    };
 
-    // Non-looped PP4 never prime-ramps non-output chunks or splits continuation final outputs.
-    assert!(!prefill_should_split_balanced(
-        false, 1, 4096, false, 0, false
-    ));
-    assert!(!prefill_should_split_balanced(
-        false, 1, 4096, true, 4, false
-    ));
-    // Only standalone short single-sequence output steps split into 4x1024 (all STEP_LOOP_OP_BOTH).
+    // 1. Standalone short output step (e.g. 4K/3264 tok) keeps balanced 4-way split (+62% 4K).
     assert!(prefill_should_split_balanced(
         false, 1, 4096, true, 0, false
     ));
-
-    let plan = plan_prefill_sub_chunks(&[0, 4096], true, true, 4, 4096);
     assert_eq!(
-        plan.iter().map(|c| c.range.len()).collect::<Vec<_>>(),
-        vec![1024, 1024, 1024, 1024]
+        prefill_split_policy(false, 4, 1, 3264, true, 0, false),
+        Balanced
     );
-    let mut loop_b_pending = false;
-    for (idx, item) in plan.iter().enumerate() {
-        let base = if item.emits_output {
-            STEP_MODE_PREFILL_DSPARK
-        } else {
-            STEP_MODE_PREFILL_DSPARK_CTX_ONLY
-        };
+    assert_eq!(
+        prefill_split_policy(false, 1, 1, 4096, true, 0, false),
+        Whole
+    );
+    let bal = plan_pol(3264, true, Balanced);
+    assert_eq!(lens_of(&bal), vec![816, 816, 816, 816]);
+
+    // 2. Multi-chunk cold first chunk stays Whole (avoids Flow-Shop +2*a ramp overhead).
+    for seq_len in [4096usize, 2560] {
+        let pol = prefill_split_policy(false, 4, 1, seq_len, false, 0, false);
+        assert_eq!(pol, Whole, "seq_len={seq_len}");
+        let plan = plan_pol(seq_len, false, pol);
+        assert_eq!(lens_of(&plan), vec![seq_len]);
+        assert!(plan[0].is_seq_first && plan[0].is_seq_last && !plan[0].emits_output);
+    }
+
+    // 3. Steady-state middle chunk (in_flight > 0) and multi-seq stay Whole ([4096]).
+    assert_eq!(
+        prefill_split_policy(false, 4, 1, 4096, false, 3, false),
+        Whole
+    );
+    assert_eq!(
+        prefill_split_policy(false, 4, 2, 4096, false, 0, false),
+        Whole
+    );
+    let mid = plan_pol(4096, false, Whole);
+    assert_eq!(lens_of(&mid), vec![4096]);
+    assert!(mid[0].is_seq_first && mid[0].is_seq_last && !mid[0].emits_output);
+
+    // 4. Continuation final tails stay Whole (avoids Flow-Shop +2*a reverse-drain overhead).
+    for seq_len in [4096usize, 3200, 2000, 800] {
+        let pol = prefill_split_policy(false, 4, 1, seq_len, true, 3, false);
+        assert_eq!(pol, Whole, "seq_len={seq_len}");
+        let plan = plan_pol(seq_len, true, pol);
+        assert_eq!(lens_of(&plan), vec![seq_len]);
+        let mut loop_b_pending = false;
+        let item = &plan[0];
+        assert!(item.is_seq_first && item.is_seq_last && item.emits_output);
         let mode = next_prefill_frame_mode(
-            base,
+            STEP_MODE_PREFILL_DSPARK,
             interleave,
             item.range.len(),
-            idx + 1 < plan.len(),
+            false,
             &mut loop_b_pending,
         );
         assert_eq!(mode & STEP_LOOP_OP_MASK, STEP_LOOP_OP_BOTH);

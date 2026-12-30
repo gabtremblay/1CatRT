@@ -446,7 +446,7 @@ mod tests {
 
     #[test]
     fn scheduler_caps_match_partition_c_dual_arena_layout() {
-        // Exact agentk Partition C geometry: total_lbas=125_026_902, base=68_157_440, tail=16_384.
+        // Exact reference Partition C geometry: total_lbas=125_026_902, base=68_157_440, tail=16_384.
         let cfg = ColdKvMFlashConfig::default();
         let total_lbas: u64 = 125_026_902;
         let usable_lbas: u64 = total_lbas - MIN_SAFE_COLD_KV_BASE_LBA - 16_384;
