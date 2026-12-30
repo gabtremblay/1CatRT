@@ -497,7 +497,7 @@ impl DeepseekV41Rank {
                             weight_codes: codes.as_ptr(),
                             weight_scales: scales.as_ptr(),
                             bias: std::ptr::null(),
-                            output: self.d_o_mid.as_mut_ptr(),
+                            output: self.o_mid_mut().as_mut_ptr(),
                             workspace: ws_ptr.as_mut_ptr(),
                             workspace_bytes: ws_bytes,
                             m: num_tokens,
