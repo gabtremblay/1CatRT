@@ -17,8 +17,9 @@ use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::qwen4_rope::Qwen4Rope;
 use crate::scheduler_config::SchedulerPolicyConfig;
 use crate::state_pool_budget::{
-    PrefixStateBudget, estimate_prefix_state_slot_bytes, probe_safe_host_ram_bytes,
-    resolve_l2_state_pool_budget,
+    MAX_AUTO_L2_STATE_RAM_BYTES, MAX_AUTO_L2_STATE_RAM_BYTES_EXL3, PrefixStateBudget,
+    cold_kv_mflashkv_env_enabled, estimate_prefix_state_slot_bytes, l2_state_slots_env_override,
+    probe_safe_host_ram_bytes, resolve_l2_state_pool_budget_with_options,
 };
 use crate::vram_budget::{format_tight_capacity_warning, resolve_budget_and_concurrency};
 
@@ -667,17 +668,30 @@ impl SM70ExecutionPlan {
         } else {
             0
         };
-        let (l2_host_slots, l2_host_bytes_per_rank, l2_auto_enabled) = resolve_l2_state_pool_budget(
-            state_kind,
-            model_cfg.family.supports_l2_state_offload(),
-            model_cfg.family.supports_l2_hicache() && !host_kv.active_sparse_enabled(),
-            config.enable_prefix_cache,
-            host_slot_bytes,
-            config.tp_size,
-            explicit_state_host_bytes,
-            scheduler.auto_l2_state_pool,
-            safe_host_ram,
-        );
+        // When raw-NVMe MFlashKV Partition C Cold KV is enabled, `--hicache-gb 0` suppresses
+        // the CPU RAM KV slab while keeping decoupled Premix `HostStateSlab` active (capped at
+        // 4 GiB total on EXL3 hybrid models to protect pinned cold experts and OS headroom).
+        let effective_auto_l2_state =
+            scheduler.auto_l2_state_pool || cold_kv_mflashkv_env_enabled();
+        let auto_l2_ram_cap = if model_cfg.quant_scheme == QuantScheme::Exl3 {
+            MAX_AUTO_L2_STATE_RAM_BYTES_EXL3
+        } else {
+            MAX_AUTO_L2_STATE_RAM_BYTES
+        };
+        let (l2_host_slots, l2_host_bytes_per_rank, l2_auto_enabled) =
+            resolve_l2_state_pool_budget_with_options(
+                state_kind,
+                model_cfg.family.supports_l2_state_offload(),
+                model_cfg.family.supports_l2_hicache() && !host_kv.active_sparse_enabled(),
+                config.enable_prefix_cache,
+                host_slot_bytes,
+                config.tp_size,
+                explicit_state_host_bytes,
+                effective_auto_l2_state,
+                safe_host_ram,
+                auto_l2_ram_cap,
+                l2_state_slots_env_override(),
+            );
         let prefix_state = PrefixStateBudget {
             kind: state_kind,
             gpu_bytes_per_slot: gpu_slot_bytes,

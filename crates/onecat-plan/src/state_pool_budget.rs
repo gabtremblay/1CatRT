@@ -30,7 +30,24 @@ pub const MAX_L2_HOST_STATE_SLOTS: usize = 4096;
 /// Minimum L2 slots required before auto-enabling the lazy-pinned State-Only L2 pool.
 const MIN_AUTO_L2_STATE_SLOTS: usize = 16;
 /// Hard ceiling on total host RAM auto-provisioned for State-Only L2 across all ranks.
-const MAX_AUTO_L2_STATE_RAM_BYTES: u64 = 32 * GIB;
+pub const MAX_AUTO_L2_STATE_RAM_BYTES: u64 = 32 * GIB;
+/// Conservative ceiling on total host RAM auto-provisioned for State-Only L2 on EXL3 hybrid
+/// models (whose cold experts already pin ~75-80 GiB of host RAM), keeping >= 24 GiB OS headroom.
+pub const MAX_AUTO_L2_STATE_RAM_BYTES_EXL3: u64 = 4 * GIB;
+
+/// Returns `true` when raw-NVMe MFlashKV Partition C Cold KV is enabled via env.
+pub fn cold_kv_mflashkv_env_enabled() -> bool {
+    std::env::var("ONECAT_COLD_KV_MFLASHKV")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .unwrap_or(false)
+}
+
+/// Optional explicit override for per-rank Premix L2 `HostStateSlab` slot count (`0` disables).
+pub fn l2_state_slots_env_override() -> Option<usize> {
+    std::env::var("ONECAT_L2_STATE_SLOTS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+}
 /// Minimum GPU budget floor when VRAM permits (512 MiB for medium/large slots).
 const MIN_LARGE_L1_BUDGET_BYTES: u64 = 512 * MIB;
 /// Maximum GPU budget cap for medium/large slots so long-context KV retains >= 45–75% of VRAM.
@@ -303,12 +320,52 @@ pub fn resolve_l2_state_pool_budget(
     auto_l2_state_pool: bool,
     safe_host_ram_bytes: u64,
 ) -> (usize, u64, bool) {
+    resolve_l2_state_pool_budget_with_options(
+        kind,
+        supports_l2_state_offload,
+        supports_full_kv_hicache,
+        enable_prefix_cache,
+        host_bytes_per_slot,
+        tp_size,
+        explicit_prefix_hicache_bytes_per_rank,
+        auto_l2_state_pool,
+        safe_host_ram_bytes,
+        MAX_AUTO_L2_STATE_RAM_BYTES,
+        None,
+    )
+}
+
+/// Extended [`resolve_l2_state_pool_budget`] supporting a model-aware auto host RAM ceiling
+/// (e.g. `4 GiB` total for EXL3 hybrid models) and an optional explicit per-rank slot override
+/// (`Some(0)` explicitly disables `HostStateSlab`).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_l2_state_pool_budget_with_options(
+    kind: PrefixStateKind,
+    supports_l2_state_offload: bool,
+    supports_full_kv_hicache: bool,
+    enable_prefix_cache: bool,
+    host_bytes_per_slot: u64,
+    tp_size: usize,
+    explicit_prefix_hicache_bytes_per_rank: u64,
+    auto_l2_state_pool: bool,
+    safe_host_ram_bytes: u64,
+    auto_ram_cap_bytes: u64,
+    explicit_slot_override: Option<usize>,
+) -> (usize, u64, bool) {
     if !enable_prefix_cache
         || !kind.has_prefix_state()
         || !supports_l2_state_offload
         || host_bytes_per_slot == 0
     {
         return (0, 0, false);
+    }
+    if let Some(requested) = explicit_slot_override {
+        let slots = requested.min(MAX_L2_HOST_STATE_SLOTS);
+        return (
+            slots,
+            (slots as u64).saturating_mul(host_bytes_per_slot),
+            false,
+        );
     }
     let tp = tp_size.max(1) as u64;
     let max_bytes_cap = (MAX_L2_HOST_STATE_SLOTS as u64).saturating_mul(host_bytes_per_slot);
@@ -330,10 +387,11 @@ pub fn resolve_l2_state_pool_budget(
         );
     }
 
-    if !auto_l2_state_pool || safe_host_ram_bytes == 0 {
+    if !auto_l2_state_pool || safe_host_ram_bytes == 0 || auto_ram_cap_bytes == 0 {
         return (0, 0, false);
     }
-    let total_cap = (safe_host_ram_bytes / 6).min(MAX_AUTO_L2_STATE_RAM_BYTES);
+    let ram_cap = auto_ram_cap_bytes.min(MAX_AUTO_L2_STATE_RAM_BYTES);
+    let total_cap = (safe_host_ram_bytes / 6).min(ram_cap);
     let per_rank_cap = (total_cap / tp).min(max_bytes_cap);
     let slots = (per_rank_cap / host_bytes_per_slot) as usize;
     if slots < MIN_AUTO_L2_STATE_SLOTS {
@@ -623,5 +681,69 @@ mod tests {
                 "{name}: l2={l2}"
             );
         }
+    }
+
+    #[test]
+    fn exl3_auto_l2_state_pool_respects_4gib_cap_and_slot_override() {
+        let dsv41_slot_bytes = 40u64 * 144 * 512 * 2 + 40 * 2 * 512 * 4;
+        let (slots, bytes_per_rank, is_auto) = resolve_l2_state_pool_budget_with_options(
+            PrefixStateKind::Recurrent,
+            true,
+            false,
+            true,
+            dsv41_slot_bytes,
+            4,
+            0,
+            true,
+            84 * GIB,
+            MAX_AUTO_L2_STATE_RAM_BYTES_EXL3,
+            None,
+        );
+        assert!(is_auto);
+        assert!(
+            (160..=185).contains(&slots),
+            "unexpected EXL3 slots={slots}"
+        );
+        assert!(
+            bytes_per_rank * 4 <= MAX_AUTO_L2_STATE_RAM_BYTES_EXL3,
+            "total EXL3 HostStateSlab RAM {} exceeds 4 GiB cap",
+            bytes_per_rank * 4
+        );
+
+        // Explicit ONECAT_L2_STATE_SLOTS=0 disables L2 even when auto is enabled.
+        assert_eq!(
+            resolve_l2_state_pool_budget_with_options(
+                PrefixStateKind::Recurrent,
+                true,
+                false,
+                true,
+                dsv41_slot_bytes,
+                4,
+                0,
+                true,
+                84 * GIB,
+                MAX_AUTO_L2_STATE_RAM_BYTES_EXL3,
+                Some(0),
+            ),
+            (0, 0, false)
+        );
+
+        // Explicit ONECAT_L2_STATE_SLOTS=4 overrides cap cleanly.
+        assert_eq!(
+            resolve_l2_state_pool_budget_with_options(
+                PrefixStateKind::Recurrent,
+                true,
+                false,
+                true,
+                dsv41_slot_bytes,
+                4,
+                0,
+                false,
+                0,
+                MAX_AUTO_L2_STATE_RAM_BYTES_EXL3,
+                Some(4),
+            ),
+            (4, 4 * dsv41_slot_bytes, false)
+        );
     }
 }

@@ -9,8 +9,9 @@ use onecat_sys::ffi::{
     OnecatQkNormRopeKvDesc, OnecatQrClipScaleDesc, OnecatQsaDenseDecodeDesc,
     OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc, OnecatQsaScorerDesc, OnecatQsaShardSelectDesc,
     OnecatQsaSparseAttnDesc, OnecatQsaTopkPagesDesc, OnecatRelPagedAttnDesc,
-    OnecatSpecCtxKvWriteDesc, OnecatSpecPagedGqaDesc, OnecatStream, OnecatTieredKvLayerDesc,
-    OnecatTieredKvPackDesc, OnecatTieredKvResolveDesc, OnecatTieredKvWriteDesc,
+    OnecatSegmentedPackDesc, OnecatSpecCtxKvWriteDesc, OnecatSpecPagedGqaDesc, OnecatStream,
+    OnecatTieredKvLayerDesc, OnecatTieredKvPackDesc, OnecatTieredKvResolveDesc,
+    OnecatTieredKvWriteDesc,
 };
 use onecat_sys::{Session, check, ffi};
 
@@ -449,6 +450,66 @@ pub fn tiered_kv_pack_blocks(desc: &OnecatTieredKvPackDesc, stream: OnecatStream
 }
 
 #[inline]
+pub fn tiered_kv_pack_segments(desc: &OnecatSegmentedPackDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_tiered_kv_pack_segments(desc, stream) })?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn tiered_kv_pack_segments_gather(
+    seg_ptrs: DevicePtr,
+    seg_bytes: DevicePtr,
+    seg_offsets: DevicePtr,
+    item_ids: DevicePtr,
+    dst_staging: DeviceMutPtr,
+    num_items: i32,
+    num_segments: i32,
+    item_stride: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    let desc = OnecatSegmentedPackDesc {
+        seg_ptrs: seg_ptrs.as_u64() as *const *mut std::ffi::c_void,
+        seg_bytes: seg_bytes.as_u64() as *const i32,
+        seg_offsets: seg_offsets.as_u64() as *const i32,
+        item_ids: item_ids.as_u64() as *const i32,
+        packed_staging: dst_staging.as_u64() as *mut std::ffi::c_void,
+        num_items,
+        num_segments,
+        item_stride,
+        pack_to_staging: 1,
+    };
+    tiered_kv_pack_segments(&desc, stream)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn tiered_kv_pack_segments_scatter(
+    seg_ptrs: DevicePtr,
+    seg_bytes: DevicePtr,
+    seg_offsets: DevicePtr,
+    item_ids: DevicePtr,
+    src_staging: DevicePtr,
+    num_items: i32,
+    num_segments: i32,
+    item_stride: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    let desc = OnecatSegmentedPackDesc {
+        seg_ptrs: seg_ptrs.as_u64() as *const *mut std::ffi::c_void,
+        seg_bytes: seg_bytes.as_u64() as *const i32,
+        seg_offsets: seg_offsets.as_u64() as *const i32,
+        item_ids: item_ids.as_u64() as *const i32,
+        packed_staging: src_staging.as_u64() as *mut std::ffi::c_void,
+        num_items,
+        num_segments,
+        item_stride,
+        pack_to_staging: 0,
+    };
+    tiered_kv_pack_segments(&desc, stream)
+}
+
+#[inline]
 pub fn tiered_kv_init_directory(
     layer: &OnecatTieredKvLayerDesc,
     identity_seed_pages: i32,
@@ -504,4 +565,132 @@ pub fn tiered_kv_invalidate_pages(
         )
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod segmented_pack_tests {
+    use super::*;
+    use crate::mem::{memcpy_d2h_slice_async, memcpy_h2d_slice_async};
+    use crate::{Session, Stream};
+
+    #[test]
+    fn tiered_kv_pack_segments_gpu_roundtrip() {
+        let Ok(sess) = Session::new(0) else {
+            return;
+        };
+        let stream = Stream::new(&sess, false).expect("stream");
+        let raw_stream = stream.raw();
+
+        // Three heterogeneous arenas (simulating MLA latent KV, FP32 scales, and Indexer K).
+        let num_pool_items = 16usize;
+        let seg_bytes = [512usize, 64usize, 272usize];
+        let seg_offs = [0usize, 512usize, 576usize];
+        let item_stride = 4096i32; // 4 KiB NVMe-aligned stride > sum(seg_bytes) = 848
+
+        let mut src_host: Vec<Vec<u8>> = Vec::new();
+        let mut src_bufs = Vec::new();
+        let mut dst_bufs = Vec::new();
+        for (s_idx, &bytes) in seg_bytes.iter().enumerate() {
+            let total = num_pool_items * bytes;
+            let host: Vec<u8> = (0..total)
+                .map(|i| ((i * 37 + s_idx * 97 + 13) & 0xff) as u8)
+                .collect();
+            let d_src = sess.alloc_buffer(total).expect("d_src");
+            let d_dst = sess.alloc_zeroed(total, raw_stream).expect("d_dst");
+            memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&d_src), &host, raw_stream)
+                .expect("h2d src");
+            src_host.push(host);
+            src_bufs.push(d_src);
+            dst_bufs.push(d_dst);
+        }
+
+        let pack_ids: [i32; 6] = [15, 2, 9, 0, 11, 5];
+        let unpack_ids: [i32; 6] = [3, 14, 1, 7, 12, 4];
+
+        let d_pack_ids = sess
+            .alloc_buffer(std::mem::size_of_val(&pack_ids))
+            .expect("d_pack_ids");
+        let d_unpack_ids = sess
+            .alloc_buffer(std::mem::size_of_val(&unpack_ids))
+            .expect("d_unpack_ids");
+        memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&d_pack_ids), &pack_ids, raw_stream)
+            .expect("h2d pack_ids");
+        memcpy_h2d_slice_async(
+            DeviceMutPtr::from_buf(&d_unpack_ids),
+            &unpack_ids,
+            raw_stream,
+        )
+        .expect("h2d unpack_ids");
+
+        let src_ptrs: Vec<u64> = src_bufs
+            .iter()
+            .map(|b| DevicePtr::from_buf(b).as_u64())
+            .collect();
+        let dst_ptrs: Vec<u64> = dst_bufs
+            .iter()
+            .map(|b| DevicePtr::from_buf(b).as_u64())
+            .collect();
+        let bytes_i32: Vec<i32> = seg_bytes.iter().map(|&x| x as i32).collect();
+        let offs_i32: Vec<i32> = seg_offs.iter().map(|&x| x as i32).collect();
+
+        let d_src_ptrs = sess.alloc_buffer(src_ptrs.len() * 8).expect("d_src_ptrs");
+        let d_dst_ptrs = sess.alloc_buffer(dst_ptrs.len() * 8).expect("d_dst_ptrs");
+        let d_bytes = sess.alloc_buffer(bytes_i32.len() * 4).expect("d_bytes");
+        let d_offs = sess.alloc_buffer(offs_i32.len() * 4).expect("d_offs");
+        memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&d_src_ptrs), &src_ptrs, raw_stream)
+            .expect("h2d src_ptrs");
+        memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&d_dst_ptrs), &dst_ptrs, raw_stream)
+            .expect("h2d dst_ptrs");
+        memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&d_bytes), &bytes_i32, raw_stream)
+            .expect("h2d bytes");
+        memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&d_offs), &offs_i32, raw_stream)
+            .expect("h2d offs");
+
+        let d_stage = sess
+            .alloc_zeroed(pack_ids.len() * (item_stride as usize), raw_stream)
+            .expect("d_stage");
+
+        tiered_kv_pack_segments_gather(
+            DevicePtr::from_buf(&d_src_ptrs),
+            DevicePtr::from_buf(&d_bytes),
+            DevicePtr::from_buf(&d_offs),
+            DevicePtr::from_buf(&d_pack_ids),
+            DeviceMutPtr::from_buf(&d_stage),
+            pack_ids.len() as i32,
+            seg_bytes.len() as i32,
+            item_stride,
+            raw_stream,
+        )
+        .expect("gather");
+
+        tiered_kv_pack_segments_scatter(
+            DevicePtr::from_buf(&d_dst_ptrs),
+            DevicePtr::from_buf(&d_bytes),
+            DevicePtr::from_buf(&d_offs),
+            DevicePtr::from_buf(&d_unpack_ids),
+            DevicePtr::from_buf(&d_stage),
+            unpack_ids.len() as i32,
+            seg_bytes.len() as i32,
+            item_stride,
+            raw_stream,
+        )
+        .expect("scatter");
+        stream.sync().expect("sync");
+
+        for (s_idx, &bytes) in seg_bytes.iter().enumerate() {
+            let mut got = vec![0u8; num_pool_items * bytes];
+            memcpy_d2h_slice_async(&mut got, DevicePtr::from_buf(&dst_bufs[s_idx]), raw_stream)
+                .expect("d2h dst");
+            stream.sync().expect("sync d2h");
+            for (k, (&src_id, &dst_id)) in pack_ids.iter().zip(unpack_ids.iter()).enumerate() {
+                let s0 = (src_id as usize) * bytes;
+                let d0 = (dst_id as usize) * bytes;
+                assert_eq!(
+                    &got[d0..d0 + bytes],
+                    &src_host[s_idx][s0..s0 + bytes],
+                    "segment {s_idx} item {k} (src={src_id} -> dst={dst_id}) mismatch"
+                );
+            }
+        }
+    }
 }

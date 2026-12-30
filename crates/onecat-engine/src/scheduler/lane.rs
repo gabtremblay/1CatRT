@@ -304,6 +304,7 @@ impl ContinuousScheduler {
             all_tokens,
             penalty_counts,
             last_logprob: None,
+            prefill_pinned_checkpoints: Vec::new(),
             decode_checkpoint: None,
         });
     }
@@ -1100,7 +1101,8 @@ impl ContinuousScheduler {
                 let kv_ok = extra_blocks.saturating_add(headroom_blocks) <= free_after_others
                     && (!self.kv_pool.has_hicache() || extra_blocks <= non_evictable_free);
                 if kv_ok && self.ensure_kv_slots(seq_id, start, need_tokens).is_ok() {
-                    let seq = self.running.remove(idx);
+                    let mut seq = self.running.remove(idx);
+                    self.release_prefill_pinned_checkpoints(&mut seq.prefill_pinned_checkpoints);
                     let target_lane_tokens =
                         self.target_lane_tokens_for(prompt_len, seq.prompt_processed);
                     self.lane.jobs.push(LaneJob {

@@ -16,12 +16,13 @@ impl ContinuousScheduler {
         if idx >= self.running.len() {
             return;
         }
-        let victim = self.running.remove(idx);
+        let mut victim = self.running.remove(idx);
         self.policy.record_preemption();
         warn!(
             seq_id = victim.req.id,
             "KV pressure: preempting sequence back to waiting queue"
         );
+        self.release_prefill_pinned_checkpoints(&mut victim.prefill_pinned_checkpoints);
         if let Some((_, pin_hash)) = victim.pending_gdn_restore {
             self.unpin_hybrid_hash(pin_hash);
         }
@@ -50,7 +51,7 @@ impl ContinuousScheduler {
         if idx >= self.running.len() {
             return;
         }
-        let victim = self.running.remove(idx);
+        let mut victim = self.running.remove(idx);
         let seq_id = victim.req.id;
         warn!(
             seq_id,
@@ -59,6 +60,7 @@ impl ContinuousScheduler {
             total_blocks = self.kv_pool.total_blocks(),
             "KV pool exhausted for sole running sequence; finishing with FinishReason::Length"
         );
+        self.release_prefill_pinned_checkpoints(&mut victim.prefill_pinned_checkpoints);
         if let Some((_, pin_hash)) = victim.pending_gdn_restore {
             self.unpin_hybrid_hash(pin_hash);
         }
@@ -91,7 +93,7 @@ impl ContinuousScheduler {
 
     /// Fails the sole prefilling sequence cleanly when its prompt exceeds the entire free KV pool.
     pub(super) fn fail_single_prefill_capacity_exceeded(&mut self) {
-        if let Some(seq) = self.running.pop() {
+        if let Some(mut seq) = self.running.pop() {
             warn!(
                 seq_id = seq.req.id,
                 prompt_len = seq.req.prompt_tokens.len(),
@@ -99,6 +101,7 @@ impl ContinuousScheduler {
                 total_blocks = self.kv_pool.total_blocks(),
                 "KV pressure: failing single prefilling sequence that exceeds free KV capacity"
             );
+            self.release_prefill_pinned_checkpoints(&mut seq.prefill_pinned_checkpoints);
             if let Some((_, pin_hash)) = seq.pending_gdn_restore {
                 self.unpin_hybrid_hash(pin_hash);
             }
@@ -222,7 +225,8 @@ impl ContinuousScheduler {
         let mut i = 0;
         while i < self.running.len() {
             if self.running[i].req.cancel.is_cancelled() || self.running[i].req.tx.is_closed() {
-                let seq = self.running.remove(i);
+                let mut seq = self.running.remove(i);
+                self.release_prefill_pinned_checkpoints(&mut seq.prefill_pinned_checkpoints);
                 if let Some((_, pin_hash)) = seq.pending_gdn_restore {
                     self.unpin_hybrid_hash(pin_hash);
                 }

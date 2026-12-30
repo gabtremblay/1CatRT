@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mhc as ops_mhc;
 use onecat_ops::{
-    Comm, DeviceMutPtr, Event, GraphCache, HostMutPtr, HostPtr, OnecatHcTransitionDesc,
+    Comm, DeviceMutPtr, DevicePtr, Event, GraphCache, HostMutPtr, HostPtr, OnecatHcTransitionDesc,
     OnecatStream, Session,
 };
 use onecat_plan::AccelerationProfile;
@@ -369,6 +369,69 @@ impl ModelRunner for DeepseekV41Rank {
         done_event: &Event,
     ) -> Result<usize> {
         self.prefetch_prefix_state_slot_from_host_async(src_host_buf, slot, dma_stream, done_event)
+    }
+
+    fn init_hicache_packer(&mut self, sess: &Session, stream: OnecatStream) -> Result<()> {
+        self.init_segment_packer_impl(sess, stream)
+    }
+
+    #[inline]
+    fn supports_gpu_direct_kv_pack(&self) -> bool {
+        self.has_segment_packer_impl()
+    }
+
+    fn pack_kv_blocks_to_gpu_async(
+        &self,
+        block_ids: &[usize],
+        dst_gpu: DeviceMutPtr,
+        item_stride: usize,
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        self.pack_kv_blocks_to_gpu_async_impl(
+            block_ids,
+            dst_gpu,
+            item_stride,
+            dma_stream,
+            done_event,
+        )
+    }
+
+    fn unpack_kv_blocks_from_gpu_async(
+        &self,
+        src_gpu: DevicePtr,
+        block_ids: &[usize],
+        item_stride: usize,
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        self.unpack_kv_blocks_from_gpu_async_impl(
+            src_gpu,
+            block_ids,
+            item_stride,
+            dma_stream,
+            done_event,
+        )
+    }
+
+    fn pack_gdn_slot_to_gpu_async(
+        &self,
+        slot: usize,
+        dst_gpu: DeviceMutPtr,
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        self.pack_prefix_state_slot_to_gpu_async_impl(slot, dst_gpu, dma_stream, done_event)
+    }
+
+    fn unpack_gdn_slot_from_gpu_async(
+        &self,
+        src_gpu: DevicePtr,
+        slot: usize,
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        self.unpack_prefix_state_slot_from_gpu_async_impl(src_gpu, slot, dma_stream, done_event)
     }
 
     fn accel_profile(&self) -> Option<&AccelerationProfile> {

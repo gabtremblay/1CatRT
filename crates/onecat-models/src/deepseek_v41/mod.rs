@@ -47,7 +47,7 @@ mod weights;
 #[cfg(test)]
 mod tests;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Result;
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, PinnedBuf, Stream};
@@ -73,6 +73,29 @@ struct EngramChannel {
     raw: DeviceBuffer,
     pending: Mutex<Option<EngramTicket>>,
     dma_ring: EngramDmaRing,
+}
+
+/// Maximum KV blocks packed/unpacked in a single fused `onecat_tiered_kv_pack_segments` launch.
+pub(super) const DSV41_SEGMENT_PACK_MAX_BATCH: usize = 256;
+
+/// Pre-uploaded GPU segment descriptors for 1-launch fused packing/unpacking of DeepSeek-V4.1's
+/// heterogeneous multi-ratio compressed KV caches (84 segments) and 40x sliding-window ring +
+/// 3x C2 partial-state prefix snapshots (43 segments).
+pub(super) struct Dsv41SegmentPacker {
+    pub(super) max_kv_batch: usize,
+    pub(super) kv_block_bytes: usize,
+    pub(super) num_kv_segments: usize,
+    pub(super) d_kv_seg_ptrs: DeviceBuffer,
+    pub(super) d_kv_seg_bytes: DeviceBuffer,
+    pub(super) d_kv_seg_offsets: DeviceBuffer,
+    pub(super) d_kv_item_ids: DeviceBuffer,
+    pub(super) state_slot_bytes: usize,
+    pub(super) num_state_segments: usize,
+    pub(super) d_state_seg_ptrs: DeviceBuffer,
+    pub(super) d_state_seg_bytes: DeviceBuffer,
+    pub(super) d_state_seg_offsets: DeviceBuffer,
+    pub(super) d_state_item_ids: DeviceBuffer,
+    pub(super) d_state_bounce: Option<DeviceBuffer>,
 }
 
 pub struct DeepseekV41Rank {
@@ -238,6 +261,7 @@ pub struct DeepseekV41Rank {
     spec_capture_k: usize,
     spec_max_steps: usize,
     yoco_skip_post_kv: bool,
+    segment_packer: OnceLock<Dsv41SegmentPacker>,
 }
 
 impl DeepseekV41Rank {

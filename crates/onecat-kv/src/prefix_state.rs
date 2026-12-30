@@ -184,7 +184,7 @@ impl HybridPrefixCache {
                 CheckpointTier::Periodic => periodic += 1,
                 CheckpointTier::Superseded => superseded += 1,
             }
-            if e.is_fork {
+            if e.is_shared_fork() {
                 forks += 1;
             }
         }
@@ -303,7 +303,18 @@ impl HybridPrefixCache {
     }
     #[inline]
     pub fn fork_count(&self) -> usize {
-        self.entries.values().filter(|e| e.is_fork).count()
+        self.entries.values().filter(|e| e.is_shared_fork()).count()
+    }
+
+    /// Number of GPU prefix-state slots currently free or held by unpinned checkpoints.
+    #[inline]
+    pub fn unpinned_gdn_slots(&self) -> usize {
+        let unpinned_resident = self
+            .entries
+            .values()
+            .filter(|e| matches!(e.state, HybridStateKind::GdnSlot(_)) && e.ref_count == 0)
+            .count();
+        self.free_gdn_slots.len() + unpinned_resident
     }
     #[inline]
     pub fn periodic_reserve(&self) -> usize {
@@ -462,7 +473,7 @@ impl HybridPrefixCache {
             e.cost_priority = if e.tier == CheckpointTier::Superseded {
                 clock
             } else {
-                clock + prefill_cost_units(e.rebuild_tokens, e.is_fork, e.hit_count)
+                clock + prefill_cost_units(e.rebuild_tokens, e.is_shared_fork(), e.hit_count)
             };
             true
         } else {
@@ -477,6 +488,7 @@ impl HybridPrefixCache {
         let clock = self.aging_clock;
         if let Some(e) = self.entries.get_mut(&block_hash) {
             e.is_fork = true;
+            e.turn_end = false;
             e.tier = CheckpointTier::Endpoint;
             e.lru_tick = t;
             e.hit_count = e.hit_count.saturating_add(1);
@@ -511,6 +523,7 @@ impl HybridPrefixCache {
                         }
                     } else if parent.readers() > 0 {
                         parent.is_fork = true;
+                        parent.turn_end = false;
                         parent.tier = CheckpointTier::Endpoint;
                         parent.lru_tick = t;
                         parent.hit_count = parent.hit_count.saturating_add(1);
@@ -534,9 +547,14 @@ impl HybridPrefixCache {
 
     /// Notes that the checkpoint stands at the end of a conversation's last message.
     pub fn note_turn_end(&mut self, block_hash: u64) {
+        let clock = self.aging_clock;
         if let Some(e) = self.entries.get_mut(&block_hash) {
             e.is_fork = true;
             e.turn_end = true;
+            if e.tier != CheckpointTier::Superseded {
+                e.cost_priority =
+                    clock + prefill_cost_units(e.rebuild_tokens, e.is_shared_fork(), e.hit_count);
+            }
         }
     }
 
@@ -583,11 +601,12 @@ impl HybridPrefixCache {
             let blk = entry.token_count / block_size;
             if blk >= 1 && blk <= limit && resident[blk - 1] == hash {
                 entry.lru_tick = t;
-                if entry.is_fork {
+                let shared_fork = entry.is_shared_fork();
+                if shared_fork {
                     entry.hit_count = entry.hit_count.saturating_add(1);
                 }
-                entry.cost_priority = clock
-                    + prefill_cost_units(entry.rebuild_tokens, entry.is_fork, entry.hit_count);
+                entry.cost_priority =
+                    clock + prefill_cost_units(entry.rebuild_tokens, shared_fork, entry.hit_count);
             }
         }
     }
@@ -683,12 +702,14 @@ impl HybridPrefixCache {
             // Concurrent hit while another request restores it proves a shared branch point!
             if e.readers() > 0 {
                 e.is_fork = true;
+                e.turn_end = false;
                 e.tier = CheckpointTier::Endpoint;
             } else if e.tier == CheckpointTier::Superseded {
                 // Retried historical turn: restore active Endpoint status so retries stay warm.
                 e.tier = CheckpointTier::Endpoint;
             }
-            e.cost_priority = clock + prefill_cost_units(e.rebuild_tokens, e.is_fork, e.hit_count);
+            e.cost_priority =
+                clock + prefill_cost_units(e.rebuild_tokens, e.is_shared_fork(), e.hit_count);
             e.token_count as u64
         };
         self.hits.fetch_add(1, Ordering::Relaxed);
@@ -757,6 +778,7 @@ impl HybridPrefixCache {
                     e.lru_tick = t;
                     if is_fork {
                         e.is_fork = true;
+                        e.turn_end = false;
                     }
                     if tier == CheckpointTier::Endpoint || e.is_fork {
                         e.tier = CheckpointTier::Endpoint;
@@ -765,7 +787,8 @@ impl HybridPrefixCache {
                     e.cost_priority = if e.tier == CheckpointTier::Superseded {
                         clock
                     } else {
-                        clock + prefill_cost_units(e.rebuild_tokens, e.is_fork, e.hit_count)
+                        clock
+                            + prefill_cost_units(e.rebuild_tokens, e.is_shared_fork(), e.hit_count)
                     };
                     matches!(
                         (&e.state, &state),
@@ -799,6 +822,7 @@ impl HybridPrefixCache {
                 e.lru_tick = t;
                 if is_fork {
                     e.is_fork = true;
+                    e.turn_end = false;
                 }
                 if tier == CheckpointTier::Endpoint || e.is_fork {
                     e.tier = CheckpointTier::Endpoint;
@@ -807,7 +831,7 @@ impl HybridPrefixCache {
                 e.cost_priority = if e.tier == CheckpointTier::Superseded {
                     clock
                 } else {
-                    clock + prefill_cost_units(e.rebuild_tokens, e.is_fork, e.hit_count)
+                    clock + prefill_cost_units(e.rebuild_tokens, e.is_shared_fork(), e.hit_count)
                 };
                 let same = matches!(
                     (&old, new_slot),

@@ -8488,6 +8488,20 @@ pub struct OnecatTieredKvPackDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatSegmentedPackDesc {
+    pub seg_ptrs: *const *mut c_void,
+    pub seg_bytes: *const i32,
+    pub seg_offsets: *const i32,
+    pub item_ids: *const i32,
+    pub packed_staging: *mut c_void,
+    pub num_items: i32,
+    pub num_segments: i32,
+    pub item_stride: i32,
+    pub pack_to_staging: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatTieredKvLayerDesc {
     pub hot_k: *mut c_void,
     pub hot_v: *mut c_void,
@@ -8545,6 +8559,10 @@ pub struct OnecatTieredKvResolveDesc {
 crate::onecat_ffi_dispatch! {
     pub fn onecat_tiered_kv_pack_blocks(
         desc: *const OnecatTieredKvPackDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_tiered_kv_pack_segments(
+        desc: *const OnecatSegmentedPackDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_tiered_kv_init_directory(

@@ -274,6 +274,13 @@ impl HostStateSlab {
         Ok(chunk.as_host_ptr().byte_add(in_chunk * self.slot_bytes))
     }
 
+    /// Returns a read-only host pointer to a materialized L2 state slot (used for direct H2D
+    /// spillover into GPU-Direct MFlashKV staging without extra host bounce buffers).
+    #[inline]
+    pub(super) fn slot_host_ptr(&self, l2_state_slot: usize) -> Result<HostPtr> {
+        self.slot_const_ptr(l2_state_slot)
+    }
+
     /// Synchronizes all prior D2H demotions on `dma_stream` so host-to-host spillover reads land
     /// on finished pinned bytes before the slot is overwritten by the next step's demotes.
     pub(super) fn sync_stream(&self) -> Result<()> {

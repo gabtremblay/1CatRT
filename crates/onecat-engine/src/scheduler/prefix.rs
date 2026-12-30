@@ -1326,7 +1326,7 @@ impl ContinuousScheduler {
             protected,
             checkpoint_rebuild_tokens(token_count, tier, protected, checkpoint_targets),
         );
-        if turn_end {
+        if turn_end && !is_fork {
             hc.note_turn_end(boundary_hash);
         }
         if tier == CheckpointTier::Endpoint && !is_fork {
@@ -1338,6 +1338,27 @@ impl ContinuousScheduler {
             }
         }
         self.kv_pool.attach_state_anchor(boundary_hash);
+    }
+
+    /// Releases all mid-prefill shared-fork checkpoint pins held by a sequence.
+    pub(super) fn release_prefill_pinned_checkpoints(&mut self, hashes: &mut Vec<u64>) {
+        for hash in hashes.drain(..) {
+            self.unpin_hybrid_hash(hash);
+        }
+    }
+
+    /// Releases mid-prefill shared-fork checkpoint pins for any running sequence that has finished
+    /// prefill.
+    pub(super) fn release_completed_prefill_pins(&mut self) {
+        let mut to_unpin = Vec::new();
+        for seq in &mut self.running {
+            if !seq.is_prefilling() && !seq.prefill_pinned_checkpoints.is_empty() {
+                to_unpin.append(&mut seq.prefill_pinned_checkpoints);
+            }
+        }
+        for hash in to_unpin {
+            self.unpin_hybrid_hash(hash);
+        }
     }
 
     /// Commits materialized post-forward state snapshots into `HybridPrefixCache` once their KV
@@ -1354,6 +1375,7 @@ impl ContinuousScheduler {
                 .running
                 .iter()
                 .find(|s| s.req.id == seq_id && s.all_tokens.len() >= token_count);
+            let still_prefilling = seq.is_some_and(|s| s.is_prefilling());
             let (shared, targets, parent, session) = seq.map_or_else(Default::default, |s| {
                 (
                     s.split_checkpoints.clone(),
@@ -1365,6 +1387,21 @@ impl ContinuousScheduler {
             let wanted = seq.is_some();
             let state = (boundary_hash, token_count, slot, tier);
             self.commit_gdn_checkpoint(state, wanted, &shared, &targets, parent, session);
+            if wanted && still_prefilling && shared.is_fork(token_count) {
+                let already_pinned = self
+                    .running
+                    .iter()
+                    .find(|s| s.req.id == seq_id)
+                    .is_some_and(|s| s.prefill_pinned_checkpoints.contains(&boundary_hash));
+                if !already_pinned
+                    && let Some(hc) = self.hybrid_cache.as_mut()
+                    && hc.unpinned_gdn_slots() > 1
+                    && hc.pin(boundary_hash)
+                    && let Some(s) = self.running.iter_mut().find(|s| s.req.id == seq_id)
+                {
+                    s.prefill_pinned_checkpoints.push(boundary_hash);
+                }
+            }
         }
         self.sync_state_unit_evictions(true);
     }

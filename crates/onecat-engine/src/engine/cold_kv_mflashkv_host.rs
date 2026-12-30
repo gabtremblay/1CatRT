@@ -15,7 +15,9 @@ use onecat_models::ModelRunner;
 use onecat_models::blocks::PagedKvArena;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mflashkv::{MFlashKvClient, MFlashKvOpenParams, MIN_SAFE_COLD_KV_BASE_LBA};
-use onecat_ops::{Event, OnecatStream, PinnedBuf, Session, Stream};
+use onecat_ops::{
+    DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatStream, PinnedBuf, Session, Stream,
+};
 use onecat_plan::{ModelConfig, SM70ExecutionPlan};
 use tracing::info;
 
@@ -26,7 +28,84 @@ use crate::engine::host_kv_slab::{
 };
 use crate::engine::host_state_slab::HostStateSlab;
 
-const MFLASHKV_STAGE_BATCH_BLOCKS: usize = 64;
+const MFLASHKV_HOST_STAGE_BATCH_BLOCKS: usize = 64;
+const MFLASHKV_GPU_STAGE_BATCH_BLOCKS: usize = 256;
+
+/// Allocates a zero-initialized GPU staging buffer with a guaranteed `L3_LBA_BYTES` (4 KiB)
+/// aligned base offset for MFlashKV GPU-Direct NVMe transfers and 16-byte vectorized pack kernels.
+fn alloc_aligned_gpu_stage(
+    sess: &Session,
+    bytes: usize,
+    stream: OnecatStream,
+) -> Result<(DeviceBuffer, usize)> {
+    let buf = sess.alloc_zeroed(bytes.saturating_add(L3_LBA_BYTES), stream)?;
+    let base = DevicePtr::from_buf(&buf).as_u64() as usize;
+    let rem = base % L3_LBA_BYTES;
+    let align_off = if rem == 0 { 0 } else { L3_LBA_BYTES - rem };
+    Ok((buf, align_off))
+}
+
+/// Coalesces sorted `l2_slot_id` runs into batched `(first_lbas, block_counts, stage_byte_offsets)`
+/// for `MFlashKvClient::{write_slabs_gpu,read_slabs_gpu}`.
+///
+/// Adjacent `l2_slot_id` values (`slot == prev_slot + 1`) are merged into a single larger slab
+/// request because their staging offsets are also contiguous (`idx * kv_stride`). Non-adjacent
+/// slots (e.g. DCP stride-4 per-rank slices) emit separate slab requests that MFlashKV pipelines
+/// across full NVMe queue depth inside one GPU kernel launch.
+fn coalesce_l2_slot_runs(
+    l2_slots: &[usize],
+    comp_base_lba: u64,
+    comp_slot_lbas: u32,
+    kv_stride: usize,
+) -> (Vec<u64>, Vec<u32>, Vec<usize>) {
+    let mut first_lbas = Vec::with_capacity(l2_slots.len());
+    let mut block_counts = Vec::with_capacity(l2_slots.len());
+    let mut stage_offsets = Vec::with_capacity(l2_slots.len());
+    if l2_slots.is_empty() || comp_slot_lbas == 0 {
+        return (first_lbas, block_counts, stage_offsets);
+    }
+
+    let mut run_start_slot = l2_slots[0];
+    let mut run_prev_slot = l2_slots[0];
+    let mut run_lbas = comp_slot_lbas;
+    let mut run_stage_off = 0usize;
+
+    for (idx, &slot) in l2_slots.iter().enumerate().skip(1) {
+        if slot == run_prev_slot.saturating_add(1)
+            && let Some(next_lbas) = run_lbas.checked_add(comp_slot_lbas)
+        {
+            run_prev_slot = slot;
+            run_lbas = next_lbas;
+        } else {
+            first_lbas.push(comp_base_lba + (run_start_slot as u64) * u64::from(comp_slot_lbas));
+            block_counts.push(run_lbas);
+            stage_offsets.push(run_stage_off);
+            run_start_slot = slot;
+            run_prev_slot = slot;
+            run_lbas = comp_slot_lbas;
+            run_stage_off = idx * kv_stride;
+        }
+    }
+    first_lbas.push(comp_base_lba + (run_start_slot as u64) * u64::from(comp_slot_lbas));
+    block_counts.push(run_lbas);
+    stage_offsets.push(run_stage_off);
+
+    (first_lbas, block_counts, stage_offsets)
+}
+
+enum MFlashKvStage {
+    /// Zero host RAM staging: fused GPU pack/unpack + batched GPU-Direct `read/write_slabs_gpu`.
+    GpuDirect {
+        d_kv_stage: DeviceBuffer,
+        kv_stage_off: usize,
+        d_win_stage: Option<(DeviceBuffer, usize)>,
+    },
+    /// Legacy pinned host bounce staging (used for file-backed tests or runners without GPU pack).
+    HostBounce {
+        kv_stage: PinnedBuf<u8>,
+        win_stage: Option<PinnedBuf<u8>>,
+    },
+}
 
 /// Per-rank L2/L3 Cold KV backing store: either pinned CPU RAM slab or raw-NVMe MFlashKV Partition C.
 pub(in crate::engine) enum RankHiCacheHost {
@@ -46,7 +125,9 @@ impl RankHiCacheHost {
         shared_registry: Option<&SharedHostKvRegistry>,
         stream: OnecatStream,
     ) -> Result<Option<Self>> {
-        if let Some(mf) = RankMFlashKvColdHost::try_alloc(sess, rank, plan, model_cfg, runner)? {
+        if let Some(mf) =
+            RankMFlashKvColdHost::try_alloc(sess, rank, plan, model_cfg, runner, stream)?
+        {
             return Ok(Some(Self::MFlashKv(Box::new(mf))));
         }
         Ok(RankRamHiCacheHost::alloc(
@@ -114,16 +195,16 @@ impl RankHiCacheHost {
 }
 
 /// Per-rank raw NVMe MFlashKV Partition C backing store for `RankHiCacheHost`.
-/// Holds only tiny pinned DMA staging buffers (~7.4 MiB/rank) while backing tens of millions of
-/// cold KV tokens + thousands of sliding-window prefix snapshots directly on raw NVMe LBAs.
+/// Uses GPU-Direct 4 KiB-aligned staging (`0 MiB` host RAM staging, ~12.6 MiB VRAM/rank) whenever
+/// both `libmflashkv_bridge.so` and the `ModelRunner`'s fused GPU pack kernels are available,
+/// falling back to pinned host staging for file-backed tests or legacy runners.
 pub(in crate::engine) struct RankMFlashKvColdHost {
     rank: usize,
     client: Arc<MFlashKvClient>,
     layout: L3DualArenaLayout,
     usable_bytes: usize,
     gdn_slot_bytes: usize,
-    kv_stage: PinnedBuf<u8>,
-    win_stage: Option<PinnedBuf<u8>>,
+    stage: MFlashKvStage,
     slot_hashes: HashMap<usize, u64>,
     win_slots: HashMap<usize, usize>,
     win_order: VecDeque<usize>,
@@ -141,6 +222,7 @@ impl RankMFlashKvColdHost {
         plan: &SM70ExecutionPlan,
         model_cfg: &ModelConfig,
         runner: &mut dyn ModelRunner,
+        stream: OnecatStream,
     ) -> Result<Option<Self>> {
         let Some(cfg) = ColdKvMFlashConfig::from_env() else {
             return Ok(None);
@@ -158,6 +240,7 @@ impl RankMFlashKvColdHost {
         if kv_block_bytes == 0 {
             return Ok(None);
         }
+        runner.init_hicache_packer(sess, stream)?;
         ensure!(
             cfg.base_lba >= L3_MIN_SAFE_RAW_NVME_BASE_LBA,
             "MFlashKV Cold KV base_lba={} < {} (refusing to overlap Partition A/B)",
@@ -210,18 +293,47 @@ impl RankMFlashKvColdHost {
         };
         let usable_bytes = (usable_lbas as usize).saturating_mul(L3_LBA_BYTES);
         let kv_stride = (comp_slot_lbas as usize) * L3_LBA_BYTES;
-        let kv_stage = PinnedBuf::zeroed(MFLASHKV_STAGE_BATCH_BLOCKS * kv_stride)?;
-        let win_stage = if gdn_slot_bytes > 0 {
-            Some(PinnedBuf::zeroed((win_slot_lbas as usize) * L3_LBA_BYTES)?)
+        let win_stride = (win_slot_lbas as usize) * L3_LBA_BYTES;
+        let use_gpu_direct = client.is_bridge_backed() && runner.supports_gpu_direct_kv_pack();
+        let (stage, host_staging_mib, gpu_staging_mib) = if use_gpu_direct {
+            let (d_kv_stage, kv_stage_off) =
+                alloc_aligned_gpu_stage(sess, MFLASHKV_GPU_STAGE_BATCH_BLOCKS * kv_stride, stream)?;
+            let d_win_stage = if gdn_slot_bytes > 0 {
+                Some(alloc_aligned_gpu_stage(sess, win_stride, stream)?)
+            } else {
+                None
+            };
+            let gpu_bytes = d_kv_stage.len() + d_win_stage.as_ref().map_or(0, |(b, _)| b.len());
+            (
+                MFlashKvStage::GpuDirect {
+                    d_kv_stage,
+                    kv_stage_off,
+                    d_win_stage,
+                },
+                0.0,
+                gpu_bytes as f64 / (1024.0 * 1024.0),
+            )
         } else {
-            None
+            let kv_stage = PinnedBuf::zeroed(MFLASHKV_HOST_STAGE_BATCH_BLOCKS * kv_stride)?;
+            let win_stage = if gdn_slot_bytes > 0 {
+                Some(PinnedBuf::zeroed(win_stride)?)
+            } else {
+                None
+            };
+            let host_bytes = kv_stage.len() + win_stage.as_ref().map_or(0, |b| b.len());
+            (
+                MFlashKvStage::HostBounce {
+                    kv_stage,
+                    win_stage,
+                },
+                host_bytes as f64 / (1024.0 * 1024.0),
+                0.0,
+            )
         };
         let dma_stream = Stream::new(sess, false)?;
         let compute_ready_ev = Event::new(sess, false)?;
         let dma_done_ev = Event::new(sess, false)?;
         let cold_tokens = layout.comp_capacity.saturating_mul(plan.block_size);
-        let staging_mib =
-            (kv_stage.len() + win_stage.as_ref().map_or(0, |b| b.len())) as f64 / (1024.0 * 1024.0);
         info!(
             rank,
             qid = rank_qid,
@@ -240,7 +352,9 @@ impl RankMFlashKvColdHost {
                 "{:.2}",
                 layout.total_bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
             ),
-            host_staging_mib = format_args!("{:.2}", staging_mib),
+            gpu_direct = use_gpu_direct,
+            gpu_staging_mib = format_args!("{:.2}", gpu_staging_mib),
+            host_staging_mib = format_args!("{:.2}", host_staging_mib),
             "mounted MFlashKV Partition C raw-NVMe Cold KV tier (0 GiB host RAM slab)"
         );
         Ok(Some(Self {
@@ -249,8 +363,7 @@ impl RankMFlashKvColdHost {
             layout,
             usable_bytes,
             gdn_slot_bytes,
-            kv_stage,
-            win_stage,
+            stage,
             slot_hashes: HashMap::new(),
             win_slots: HashMap::new(),
             win_order: VecDeque::new(),
@@ -265,11 +378,6 @@ impl RankMFlashKvColdHost {
     #[inline]
     fn reported_budget_bytes(&self) -> usize {
         self.usable_bytes
-    }
-
-    #[inline]
-    fn comp_lba(&self, l2_slot_id: usize) -> u64 {
-        self.layout.comp_base_lba + (l2_slot_id as u64) * u64::from(self.layout.comp_slot_lbas)
     }
 
     #[inline]
@@ -329,6 +437,7 @@ impl RankMFlashKvColdHost {
         self.apply_win_drops(evict_ops);
         let slot_bytes = self.gdn_slot_bytes;
         let win_lbas = self.layout.win_slot_lbas;
+        let dma_raw = self.dma_stream.raw();
         for op in evict_ops {
             let Some(slab_slot) = op.src_state_slab_slot else {
                 continue;
@@ -343,12 +452,31 @@ impl RankMFlashKvColdHost {
             let win_idx = self.alloc_or_reuse_win_idx(op.l2_slot_id)?;
             if self.rank == 0 {
                 let lba = self.win_lba(win_idx);
-                let stage = self
-                    .win_stage
-                    .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("missing MFlashKV win_stage buffer"))?;
-                state_slab.copy_slot_to_slice(slab_slot, &mut stage[..slot_bytes])?;
-                self.client.write_host(lba, win_lbas, stage, false)?;
+                match &mut self.stage {
+                    MFlashKvStage::GpuDirect { d_win_stage, .. } => {
+                        let (d_win, off) = d_win_stage.as_ref().ok_or_else(|| {
+                            anyhow::anyhow!("missing MFlashKV GPU win_stage buffer")
+                        })?;
+                        let src_host = state_slab.slot_host_ptr(slab_slot)?;
+                        let dst_gpu = DeviceMutPtr::from_buf_offset(d_win, *off);
+                        ops_mem::memcpy_h2d_host_async(dst_gpu, src_host, slot_bytes, dma_raw)?;
+                        self.client.write_slabs_gpu(
+                            &[lba],
+                            &[win_lbas],
+                            &[dst_gpu.as_const()],
+                            dma_raw,
+                            false,
+                            true,
+                        )?;
+                    }
+                    MFlashKvStage::HostBounce { win_stage, .. } => {
+                        let stage = win_stage
+                            .as_mut()
+                            .ok_or_else(|| anyhow::anyhow!("missing MFlashKV win_stage buffer"))?;
+                        state_slab.copy_slot_to_slice(slab_slot, &mut stage[..slot_bytes])?;
+                        self.client.write_host(lba, win_lbas, stage, false)?;
+                    }
+                }
             }
             self.slot_hashes.insert(op.l2_slot_id, op.block_hash);
         }
@@ -387,28 +515,77 @@ impl RankMFlashKvColdHost {
             if op.l1_block_id != HICACHE_SKIP_KV_EVICT_L1_BLOCK
                 && runner.owns_kv_block(op.l1_block_id)
             {
-                owned_evicts.push((op.l1_block_id, op.l2_slot_id));
+                owned_evicts.push((op.l2_slot_id, op.l1_block_id));
             }
         }
-        for chunk in owned_evicts.chunks(MFLASHKV_STAGE_BATCH_BLOCKS) {
-            for (idx, &(l1_block_id, _)) in chunk.iter().enumerate() {
-                let dst = self.kv_stage.as_host_mut_ptr().byte_add(idx * kv_stride);
-                runner.evict_kv_block_to_host_async(
-                    l1_block_id,
-                    dst,
-                    dma_raw,
-                    &self.dma_done_ev,
-                )?;
+        owned_evicts.sort_unstable_by_key(|&(l2_slot_id, _)| l2_slot_id);
+
+        match &mut self.stage {
+            MFlashKvStage::GpuDirect {
+                d_kv_stage,
+                kv_stage_off,
+                ..
+            } => {
+                let stage_mut = DeviceMutPtr::from_buf_offset(d_kv_stage, *kv_stage_off);
+                let stage_const = stage_mut.as_const();
+                let mut l1_blocks = Vec::with_capacity(MFLASHKV_GPU_STAGE_BATCH_BLOCKS);
+                let mut l2_slots = Vec::with_capacity(MFLASHKV_GPU_STAGE_BATCH_BLOCKS);
+                for chunk in owned_evicts.chunks(MFLASHKV_GPU_STAGE_BATCH_BLOCKS) {
+                    l1_blocks.clear();
+                    l2_slots.clear();
+                    for &(l2_slot_id, l1_block_id) in chunk {
+                        l2_slots.push(l2_slot_id);
+                        l1_blocks.push(l1_block_id);
+                    }
+                    runner.pack_kv_blocks_to_gpu_async(
+                        &l1_blocks,
+                        stage_mut,
+                        kv_stride,
+                        dma_raw,
+                        &self.dma_done_ev,
+                    )?;
+                    let (first_lbas, block_counts, stage_offs) = coalesce_l2_slot_runs(
+                        &l2_slots,
+                        self.layout.comp_base_lba,
+                        comp_lbas,
+                        kv_stride,
+                    );
+                    let gpu_srcs: Vec<DevicePtr> = stage_offs
+                        .iter()
+                        .map(|&off| stage_const.byte_add(off))
+                        .collect();
+                    self.client.write_slabs_gpu(
+                        &first_lbas,
+                        &block_counts,
+                        &gpu_srcs,
+                        dma_raw,
+                        false,
+                        true,
+                    )?;
+                }
             }
-            self.dma_stream.sync()?;
-            for (idx, &(_, l2_slot_id)) in chunk.iter().enumerate() {
-                let off = idx * kv_stride;
-                self.client.write_host(
-                    self.comp_lba(l2_slot_id),
-                    comp_lbas,
-                    &self.kv_stage[off..off + kv_stride],
-                    false,
-                )?;
+            MFlashKvStage::HostBounce { kv_stage, .. } => {
+                for chunk in owned_evicts.chunks(MFLASHKV_HOST_STAGE_BATCH_BLOCKS) {
+                    for (idx, &(_, l1_block_id)) in chunk.iter().enumerate() {
+                        let dst = kv_stage.as_host_mut_ptr().byte_add(idx * kv_stride);
+                        runner.evict_kv_block_to_host_async(
+                            l1_block_id,
+                            dst,
+                            dma_raw,
+                            &self.dma_done_ev,
+                        )?;
+                    }
+                    self.dma_stream.sync()?;
+                    for (idx, &(l2_slot_id, _)) in chunk.iter().enumerate() {
+                        let off = idx * kv_stride;
+                        self.client.write_host(
+                            self.layout.comp_base_lba + (l2_slot_id as u64) * u64::from(comp_lbas),
+                            comp_lbas,
+                            &kv_stage[off..off + kv_stride],
+                            false,
+                        )?;
+                    }
+                }
             }
         }
 
@@ -428,18 +605,41 @@ impl RankMFlashKvColdHost {
                 let win_idx = self.alloc_or_reuse_win_idx(op.l2_slot_id)?;
                 if self.rank == 0 {
                     let lba = self.win_lba(win_idx);
-                    let stage = self
-                        .win_stage
-                        .as_mut()
-                        .ok_or_else(|| anyhow::anyhow!("missing MFlashKV win_stage buffer"))?;
-                    runner.evict_gdn_slot_to_host_async(
-                        gdn_slot,
-                        stage.as_host_mut_ptr(),
-                        dma_raw,
-                        &self.dma_done_ev,
-                    )?;
-                    self.dma_stream.sync()?;
-                    self.client.write_host(lba, win_lbas, stage, false)?;
+                    match &mut self.stage {
+                        MFlashKvStage::GpuDirect { d_win_stage, .. } => {
+                            let (d_win, off) = d_win_stage.as_ref().ok_or_else(|| {
+                                anyhow::anyhow!("missing MFlashKV GPU win_stage buffer")
+                            })?;
+                            let dst_gpu = DeviceMutPtr::from_buf_offset(d_win, *off);
+                            runner.pack_gdn_slot_to_gpu_async(
+                                gdn_slot,
+                                dst_gpu,
+                                dma_raw,
+                                &self.dma_done_ev,
+                            )?;
+                            self.client.write_slabs_gpu(
+                                &[lba],
+                                &[win_lbas],
+                                &[dst_gpu.as_const()],
+                                dma_raw,
+                                false,
+                                true,
+                            )?;
+                        }
+                        MFlashKvStage::HostBounce { win_stage, .. } => {
+                            let stage = win_stage.as_mut().ok_or_else(|| {
+                                anyhow::anyhow!("missing MFlashKV win_stage buffer")
+                            })?;
+                            runner.evict_gdn_slot_to_host_async(
+                                gdn_slot,
+                                stage.as_host_mut_ptr(),
+                                dma_raw,
+                                &self.dma_done_ev,
+                            )?;
+                            self.dma_stream.sync()?;
+                            self.client.write_host(lba, win_lbas, stage, false)?;
+                        }
+                    }
                 }
             } else if should_clear_gdn_buf_on_evict(prev_hash, op.block_hash) {
                 self.win_order.retain(|&s| s != op.l2_slot_id);
@@ -463,33 +663,83 @@ impl RankMFlashKvColdHost {
                 owned_prefetches.push((op.l2_slot_id, op.dst_l1_block_id));
             }
         }
-        for (chunk_i, chunk) in owned_prefetches
-            .chunks(MFLASHKV_STAGE_BATCH_BLOCKS)
-            .enumerate()
-        {
-            if chunk_i > 0 {
-                self.dma_stream.sync()?;
+        owned_prefetches.sort_unstable_by_key(|&(l2_slot_id, _)| l2_slot_id);
+
+        match &mut self.stage {
+            MFlashKvStage::GpuDirect {
+                d_kv_stage,
+                kv_stage_off,
+                ..
+            } => {
+                let stage_mut = DeviceMutPtr::from_buf_offset(d_kv_stage, *kv_stage_off);
+                let stage_const = stage_mut.as_const();
+                let mut l1_blocks = Vec::with_capacity(MFLASHKV_GPU_STAGE_BATCH_BLOCKS);
+                let mut l2_slots = Vec::with_capacity(MFLASHKV_GPU_STAGE_BATCH_BLOCKS);
+                for chunk in owned_prefetches.chunks(MFLASHKV_GPU_STAGE_BATCH_BLOCKS) {
+                    l1_blocks.clear();
+                    l2_slots.clear();
+                    for &(l2_slot_id, dst_l1_block_id) in chunk {
+                        l2_slots.push(l2_slot_id);
+                        l1_blocks.push(dst_l1_block_id);
+                    }
+                    let (first_lbas, block_counts, stage_offs) = coalesce_l2_slot_runs(
+                        &l2_slots,
+                        self.layout.comp_base_lba,
+                        comp_lbas,
+                        kv_stride,
+                    );
+                    let gpu_dsts: Vec<DeviceMutPtr> = stage_offs
+                        .iter()
+                        .map(|&off| stage_mut.byte_add(off))
+                        .collect();
+                    // `read_slabs_gpu` syncs `dma_raw` before writing into `d_kv_stage`, so any
+                    // prior chunk's `unpack_kv_blocks_from_gpu_async` has completed before reuse.
+                    self.client.read_slabs_gpu(
+                        &first_lbas,
+                        &block_counts,
+                        &gpu_dsts,
+                        dma_raw,
+                        true,
+                    )?;
+                    runner.unpack_kv_blocks_from_gpu_async(
+                        stage_const,
+                        &l1_blocks,
+                        kv_stride,
+                        dma_raw,
+                        &self.dma_done_ev,
+                    )?;
+                }
             }
-            for (idx, &(l2_slot_id, _)) in chunk.iter().enumerate() {
-                let off = idx * kv_stride;
-                self.client.read_host(
-                    self.comp_lba(l2_slot_id),
-                    comp_lbas,
-                    &mut self.kv_stage[off..off + kv_stride],
-                )?;
+            MFlashKvStage::HostBounce { kv_stage, .. } => {
+                for (chunk_i, chunk) in owned_prefetches
+                    .chunks(MFLASHKV_HOST_STAGE_BATCH_BLOCKS)
+                    .enumerate()
+                {
+                    if chunk_i > 0 {
+                        self.dma_stream.sync()?;
+                    }
+                    for (idx, &(l2_slot_id, _)) in chunk.iter().enumerate() {
+                        let off = idx * kv_stride;
+                        self.client.read_host(
+                            self.layout.comp_base_lba + (l2_slot_id as u64) * u64::from(comp_lbas),
+                            comp_lbas,
+                            &mut kv_stage[off..off + kv_stride],
+                        )?;
+                    }
+                    for (idx, &(_, dst_l1_block_id)) in chunk.iter().enumerate() {
+                        let src = kv_stage.as_host_ptr().byte_add(idx * kv_stride);
+                        runner.prefetch_kv_block_from_host_async(
+                            src,
+                            dst_l1_block_id,
+                            dma_raw,
+                            &self.dma_done_ev,
+                        )?;
+                    }
+                }
+                if !owned_prefetches.is_empty() {
+                    self.dma_stream.sync()?;
+                }
             }
-            for (idx, &(_, dst_l1_block_id)) in chunk.iter().enumerate() {
-                let src = self.kv_stage.as_host_ptr().byte_add(idx * kv_stride);
-                runner.prefetch_kv_block_from_host_async(
-                    src,
-                    dst_l1_block_id,
-                    dma_raw,
-                    &self.dma_done_ev,
-                )?;
-            }
-        }
-        if !owned_prefetches.is_empty() {
-            self.dma_stream.sync()?;
         }
 
         for op in prefetch_ops {
@@ -503,18 +753,40 @@ impl RankMFlashKvColdHost {
                     )
                 })?;
                 let lba = self.win_lba(win_idx);
-                let stage = self
-                    .win_stage
-                    .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("missing MFlashKV win_stage buffer"))?;
-                self.client.read_host(lba, win_lbas, stage)?;
-                runner.prefetch_gdn_slot_from_host_async(
-                    stage.as_host_ptr(),
-                    dst_gdn_slot,
-                    dma_raw,
-                    &self.dma_done_ev,
-                )?;
-                self.dma_stream.sync()?;
+                match &mut self.stage {
+                    MFlashKvStage::GpuDirect { d_win_stage, .. } => {
+                        let (d_win, off) = d_win_stage.as_ref().ok_or_else(|| {
+                            anyhow::anyhow!("missing MFlashKV GPU win_stage buffer")
+                        })?;
+                        let dst_gpu = DeviceMutPtr::from_buf_offset(d_win, *off);
+                        self.client.read_slabs_gpu(
+                            &[lba],
+                            &[win_lbas],
+                            &[dst_gpu],
+                            dma_raw,
+                            true,
+                        )?;
+                        runner.unpack_gdn_slot_from_gpu_async(
+                            dst_gpu.as_const(),
+                            dst_gdn_slot,
+                            dma_raw,
+                            &self.dma_done_ev,
+                        )?;
+                    }
+                    MFlashKvStage::HostBounce { win_stage, .. } => {
+                        let stage = win_stage
+                            .as_mut()
+                            .ok_or_else(|| anyhow::anyhow!("missing MFlashKV win_stage buffer"))?;
+                        self.client.read_host(lba, win_lbas, stage)?;
+                        runner.prefetch_gdn_slot_from_host_async(
+                            stage.as_host_ptr(),
+                            dst_gdn_slot,
+                            dma_raw,
+                            &self.dma_done_ev,
+                        )?;
+                        self.dma_stream.sync()?;
+                    }
+                }
             }
         }
 
@@ -531,5 +803,48 @@ impl RankMFlashKvColdHost {
 impl Drop for RankMFlashKvColdHost {
     fn drop(&mut self) {
         let _ = self.dma_stream.sync();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesce_l2_slot_runs_merges_contiguous_and_keeps_dcp_strided_runs() {
+        let base_lba = 70_000_000u64;
+        let slot_lbas = 7u32;
+        let stride = 7 * 4096;
+
+        // Empty input produces empty outputs.
+        let (lbas, counts, offs) = coalesce_l2_slot_runs(&[], base_lba, slot_lbas, stride);
+        assert!(lbas.is_empty() && counts.is_empty() && offs.is_empty());
+
+        // Fully contiguous slots merge into 1 slab at offset 0.
+        let (lbas, counts, offs) =
+            coalesce_l2_slot_runs(&[10, 11, 12, 13], base_lba, slot_lbas, stride);
+        assert_eq!(lbas, vec![base_lba + 10 * 7]);
+        assert_eq!(counts, vec![28]);
+        assert_eq!(offs, vec![0]);
+
+        // DCP TP4 stride-4 slots emit 4 separate slabs at exact staging offsets.
+        let (lbas, counts, offs) =
+            coalesce_l2_slot_runs(&[0, 4, 8, 12], base_lba, slot_lbas, stride);
+        assert_eq!(
+            lbas,
+            vec![base_lba, base_lba + 28, base_lba + 56, base_lba + 84]
+        );
+        assert_eq!(counts, vec![7, 7, 7, 7]);
+        assert_eq!(offs, vec![0, stride, 2 * stride, 3 * stride]);
+
+        // Mixed contiguous + gapped runs merge contiguous sub-runs cleanly.
+        let (lbas, counts, offs) =
+            coalesce_l2_slot_runs(&[2, 3, 4, 10, 20, 21], base_lba, slot_lbas, stride);
+        assert_eq!(
+            lbas,
+            vec![base_lba + 2 * 7, base_lba + 10 * 7, base_lba + 20 * 7]
+        );
+        assert_eq!(counts, vec![21, 7, 14]);
+        assert_eq!(offs, vec![0, 3 * stride, 4 * stride]);
     }
 }

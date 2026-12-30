@@ -136,6 +136,9 @@ pub(super) struct ActiveSequence {
     pub(super) penalty_counts: HashMap<i32, i32>,
     /// Most recent sampled token's optional logprob metadata (used by PD Prefill handoff).
     pub(super) last_logprob: Option<crate::request::TokenLogprobInfo>,
+    /// Shared-prefix fork checkpoints pinned while this sequence finishes chunked prefill so
+    /// subsequent prefill chunks cannot self-evict their own newly-committed fork boundary.
+    pub(super) prefill_pinned_checkpoints: Vec<u64>,
     /// Private rolling decode-frontier checkpoint slot for recurrent hybrid models.
     decode_checkpoint: Option<decode_snapshot::DecodeCheckpointState>,
 }
@@ -1237,6 +1240,7 @@ impl ContinuousScheduler {
                 all_tokens,
                 penalty_counts,
                 last_logprob: None,
+                prefill_pinned_checkpoints: Vec::new(),
                 decode_checkpoint: None,
             });
         }

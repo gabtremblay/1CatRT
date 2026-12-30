@@ -11642,6 +11642,56 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatTieredKvPackDesc, pack_to_staging),
     ),
     (
+        "OnecatSegmentedPackDesc",
+        None,
+        size_of::<ffi::OnecatSegmentedPackDesc>(),
+    ),
+    (
+        "OnecatSegmentedPackDesc",
+        Some("seg_ptrs"),
+        offset_of!(ffi::OnecatSegmentedPackDesc, seg_ptrs),
+    ),
+    (
+        "OnecatSegmentedPackDesc",
+        Some("seg_bytes"),
+        offset_of!(ffi::OnecatSegmentedPackDesc, seg_bytes),
+    ),
+    (
+        "OnecatSegmentedPackDesc",
+        Some("seg_offsets"),
+        offset_of!(ffi::OnecatSegmentedPackDesc, seg_offsets),
+    ),
+    (
+        "OnecatSegmentedPackDesc",
+        Some("item_ids"),
+        offset_of!(ffi::OnecatSegmentedPackDesc, item_ids),
+    ),
+    (
+        "OnecatSegmentedPackDesc",
+        Some("packed_staging"),
+        offset_of!(ffi::OnecatSegmentedPackDesc, packed_staging),
+    ),
+    (
+        "OnecatSegmentedPackDesc",
+        Some("num_items"),
+        offset_of!(ffi::OnecatSegmentedPackDesc, num_items),
+    ),
+    (
+        "OnecatSegmentedPackDesc",
+        Some("num_segments"),
+        offset_of!(ffi::OnecatSegmentedPackDesc, num_segments),
+    ),
+    (
+        "OnecatSegmentedPackDesc",
+        Some("item_stride"),
+        offset_of!(ffi::OnecatSegmentedPackDesc, item_stride),
+    ),
+    (
+        "OnecatSegmentedPackDesc",
+        Some("pack_to_staging"),
+        offset_of!(ffi::OnecatSegmentedPackDesc, pack_to_staging),
+    ),
+    (
         "OnecatTieredKvLayerDesc",
         None,
         size_of::<ffi::OnecatTieredKvLayerDesc>(),

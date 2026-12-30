@@ -173,6 +173,13 @@ impl HybridPrefixEntry {
     pub fn readers(&self) -> u32 {
         self.ref_count.saturating_sub(self.save_pins)
     }
+
+    /// True when this checkpoint is a genuine multi-branch shared-prefix fork rather than a
+    /// single-conversation `turn_end` checkpoint.
+    #[inline]
+    pub fn is_shared_fork(&self) -> bool {
+        self.is_fork && !self.turn_end
+    }
 }
 
 /// Telemetry snapshot for [`crate::HybridPrefixCache`].

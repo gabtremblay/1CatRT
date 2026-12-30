@@ -209,6 +209,39 @@ pub(super) fn stage_headroom_bytes(
     }
 }
 
+/// Additional VRAM window reserved for EXL3 hybrid prefix-state snapshots above
+/// `headroom_bytes + active_state_slots` rings. At 256 MiB, `resolve_dsv41_prefix_snapshot_slots`
+/// (`0.55` hard cap) resolves 24 warm GPU prefix slots on 40-layer TP4 DeepSeek-V4.1 (~135 MiB,
+/// <0.7% of Hot EXL3 VRAM) and enables rolling decode-frontier checkpoints (`cap >= 4`).
+const EXL3_HYBRID_PREFIX_WINDOW_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Computes the effective free-VRAM ceiling passed to `resolve_dsv41_prefix_snapshot_slots`
+/// when EXL3 hybrid mode is active. Keeps `active_state_slots` additive so `max_concurrency`
+/// never starves prefix snapshot slots, and lifts the cap when `ONECAT_PREFIX_SNAPSHOT_SLOTS`
+/// is explicitly configured.
+pub(super) fn exl3_hybrid_prefix_vram_cap(
+    free_vram_bytes: u64,
+    headroom_bytes: u64,
+    active_state_slots: usize,
+    num_layers: usize,
+    num_c2_states: usize,
+    has_explicit_env_override: bool,
+) -> u64 {
+    if has_explicit_env_override {
+        return free_vram_bytes;
+    }
+    let per_slot_bytes = (num_layers as u64)
+        .saturating_mul(super::types::DSV41_WIN_RING_LEN as u64)
+        .saturating_mul(512 * 2)
+        .saturating_add((num_c2_states as u64).saturating_mul(2 * 512 * 4));
+    let active_bytes = (active_state_slots as u64).saturating_mul(per_slot_bytes);
+    free_vram_bytes.min(
+        headroom_bytes
+            .saturating_add(active_bytes)
+            .saturating_add(EXL3_HYBRID_PREFIX_WINDOW_BYTES),
+    )
+}
+
 /// Bounds prefix-snapshot ring VRAM in EXL3 hybrid mode and allocates `c2_partial_states`
 /// and `win_ring_caches` before EXL3 bank sizing so Hot EXL3 sees exact remaining VRAM.
 #[allow(clippy::too_many_arguments)]
@@ -223,10 +256,19 @@ pub(super) fn alloc_dsv41_state_rings(
     stream: OnecatStream,
 ) -> Result<(usize, Vec<DeviceBuffer>, Vec<DeviceBuffer>)> {
     let pre_ring_info = device_query(sess.device_id())?;
+    let has_env_override = std::env::var("ONECAT_PREFIX_SNAPSHOT_SLOTS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .is_some();
     let prefix_vram = if is_exl3_hybrid {
-        pre_ring_info
-            .free_vram_bytes
-            .min(headroom_bytes.saturating_add(128 * 1024 * 1024))
+        exl3_hybrid_prefix_vram_cap(
+            pre_ring_info.free_vram_bytes,
+            headroom_bytes,
+            active_state_slots,
+            num_layers,
+            num_c2_states,
+            has_env_override,
+        )
     } else {
         pre_ring_info.free_vram_bytes
     };

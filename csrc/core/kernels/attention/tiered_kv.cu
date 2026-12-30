@@ -176,6 +176,49 @@ __global__ __launch_bounds__(256, 4) void tiered_kv_pack_blocks_kernel(
   }
 }
 
+__global__ __launch_bounds__(256, 4) void tiered_kv_pack_segments_kernel(
+    OnecatSegmentedPackDesc d) {
+  const int32_t item = static_cast<int32_t>(blockIdx.x);
+  const int32_t seg = static_cast<int32_t>(blockIdx.y);
+  if (item >= d.num_items || seg >= d.num_segments) {
+    return;
+  }
+  const int32_t phys = d.item_ids[item];
+  if (phys < 0) {
+    return;
+  }
+  const int32_t bytes = d.seg_bytes[seg];
+  if (bytes <= 0) {
+    return;
+  }
+  void* arena_base = d.seg_ptrs[seg];
+  if (arena_base == nullptr) {
+    return;
+  }
+  const int32_t n_u4 = bytes / static_cast<int32_t>(sizeof(uint4));
+  const int64_t arena_off =
+      static_cast<int64_t>(phys) * static_cast<int64_t>(bytes);
+  const int64_t stage_off =
+      static_cast<int64_t>(item) * static_cast<int64_t>(d.item_stride) +
+      static_cast<int64_t>(d.seg_offsets[seg]);
+  auto* arena_u4 =
+      reinterpret_cast<uint4*>(static_cast<uint8_t*>(arena_base) + arena_off);
+  auto* stage_u4 = reinterpret_cast<uint4*>(
+      static_cast<uint8_t*>(d.packed_staging) + stage_off);
+
+  if (d.pack_to_staging != 0) {
+    for (int32_t i = static_cast<int32_t>(threadIdx.x); i < n_u4;
+         i += static_cast<int32_t>(blockDim.x)) {
+      stage_u4[i] = __ldg(arena_u4 + i);
+    }
+  } else {
+    for (int32_t i = static_cast<int32_t>(threadIdx.x); i < n_u4;
+         i += static_cast<int32_t>(blockDim.x)) {
+      arena_u4[i] = __ldg(stage_u4 + i);
+    }
+  }
+}
+
 // ============================================================================
 // 2. Directory Initialization & O(1) Epoch Phase Header Advance
 // ============================================================================
@@ -1263,6 +1306,37 @@ OnecatStatus onecat_tiered_kv_pack_blocks(const OnecatTieredKvPackDesc* desc,
             static_cast<unsigned>(desc->num_layers), 1U);
   tiered_kv_pack_blocks_kernel<<<grid, 256, 0, st>>>(*desc);
   return check_kernel_launch("onecat_tiered_kv_pack_blocks");
+}
+
+OnecatStatus onecat_tiered_kv_pack_segments(const OnecatSegmentedPackDesc* desc,
+                                            OnecatStream stream) {
+  if (desc == nullptr) {
+    onecat::detail::set_last_error("onecat_tiered_kv_pack_segments: null desc");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->num_items <= 0 || desc->num_segments <= 0) {
+    return ONECAT_OK;
+  }
+  if (desc->seg_ptrs == nullptr || desc->seg_bytes == nullptr ||
+      desc->seg_offsets == nullptr || desc->item_ids == nullptr ||
+      desc->packed_staging == nullptr || desc->item_stride <= 0 ||
+      (desc->item_stride % 16) != 0 ||
+      (reinterpret_cast<uintptr_t>(desc->packed_staging) % 16) != 0) {
+    onecat::detail::set_last_error(
+        "onecat_tiered_kv_pack_segments: invalid pointers or 16B alignment");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice dev_guard(
+      onecat::detail::unwrap_stream_device(stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err,
+                                      "onecat_tiered_kv_pack_segments");
+  }
+  cudaStream_t st = onecat::detail::unwrap_stream(stream);
+  dim3 grid(static_cast<unsigned>(desc->num_items),
+            static_cast<unsigned>(desc->num_segments), 1U);
+  tiered_kv_pack_segments_kernel<<<grid, 256, 0, st>>>(*desc);
+  return check_kernel_launch("onecat_tiered_kv_pack_segments");
 }
 
 OnecatStatus onecat_tiered_kv_init_directory(const OnecatTieredKvLayerDesc* layer,

@@ -685,3 +685,71 @@ fn a_turns_end_is_outdated_by_its_own_next_turn_only() {
     assert_eq!(mark(&cache, 3), (CheckpointTier::Endpoint, true));
     assert!(!cache.get(3).expect("there").turn_end);
 }
+
+#[test]
+fn turn_end_does_not_outrank_true_shared_fork_and_unpinned_slots_track_pins() {
+    let mut cache = HybridPrefixCache::new_gdn(10, 2);
+    assert_eq!(cache.unpinned_gdn_slots(), 2);
+
+    // Hash 1: genuine shared-prefix fork (4096 tokens).
+    let s1 = cache.alloc_checkpoint_slot().unwrap();
+    cache.insert_checkpoint_with_meta(
+        1,
+        4096,
+        HybridStateKind::GdnSlot(s1),
+        CheckpointTier::Endpoint,
+        true,
+        4096,
+    );
+    // Hash 2: single-conversation turn_end (also 4096 tokens).
+    let s2 = cache.alloc_checkpoint_slot().unwrap();
+    cache.insert_checkpoint_with_meta(
+        2,
+        4096,
+        HybridStateKind::GdnSlot(s2),
+        CheckpointTier::Endpoint,
+        true,
+        4096,
+    );
+    cache.note_turn_end(2);
+
+    let e1 = cache.get(1).unwrap();
+    let e2 = cache.get(2).unwrap();
+    assert!(e1.is_shared_fork());
+    assert!(!e2.is_shared_fork());
+    assert!(e2.is_fork && e2.turn_end);
+    assert_eq!(cache.fork_count(), 1);
+    assert!(
+        e1.cost_priority > e2.cost_priority,
+        "true shared fork ({}) must strictly outrank equal-size turn_end ({})",
+        e1.cost_priority,
+        e2.cost_priority
+    );
+
+    // Pin tracking accurately decrements/restores unpinned GDN slot count.
+    assert_eq!(cache.unpinned_gdn_slots(), 2);
+    assert!(cache.pin(1));
+    assert_eq!(cache.unpinned_gdn_slots(), 1);
+    assert!(cache.unpin(1));
+    assert_eq!(cache.unpinned_gdn_slots(), 2);
+
+    // Touching hash 2 without branching must not inflate its cost above true shared fork 1.
+    assert!(cache.touch(2));
+    assert!(cache.get(1).unwrap().cost_priority > cache.get(2).unwrap().cost_priority);
+
+    // Eviction under capacity pressure must evict the single-conversation turn_end (2), keeping (1).
+    let s3 = cache.alloc_checkpoint_slot().unwrap();
+    cache.insert_checkpoint_with_meta(
+        3,
+        4096,
+        HybridStateKind::GdnSlot(s3),
+        CheckpointTier::Endpoint,
+        false,
+        4096,
+    );
+    assert!(cache.get(1).is_some(), "shared fork must survive eviction");
+    assert!(
+        cache.get(2).is_none(),
+        "turn_end should be evicted before equal-size shared fork"
+    );
+}

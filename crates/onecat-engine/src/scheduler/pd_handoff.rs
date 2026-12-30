@@ -210,6 +210,8 @@ impl ContinuousScheduler {
         let first_token = seq.generated_tokens[0];
         let first_logprob = seq.last_logprob.clone();
 
+        let mut prefill_pins = seq.prefill_pinned_checkpoints;
+        self.release_prefill_pinned_checkpoints(&mut prefill_pins);
         if let Some((_, pin_hash)) = seq.pending_gdn_restore {
             self.unpin_hybrid_hash(pin_hash);
         }
@@ -501,6 +503,7 @@ impl ContinuousScheduler {
             all_tokens,
             penalty_counts,
             last_logprob: spec.first_logprob.clone(),
+            prefill_pinned_checkpoints: Vec::new(),
             decode_checkpoint: None,
         };
 

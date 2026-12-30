@@ -268,3 +268,96 @@ fn tekken_inst_close_delimiter_enables_turn_boundary_checkpoint() {
         Some(5008)
     );
 }
+
+#[test]
+fn mid_prefill_split_fork_not_self_evicted_under_tight_pool() {
+    let tok = dummy_tokenizer();
+    let kv = PagedKvPool::new(4096, 16, true);
+    let mut sched = ContinuousScheduler::new(kv, 8, 4, 2048, 32_768, true, 0, 0, vec![EOS_TURN])
+        .with_hybrid_prefix_cache(8, 3)
+        .with_sparse_checkpoint_policy(SparseCheckpointPolicy::sparse_default());
+
+    let shared_sys = make_doc(11, 2048);
+    // Warm 3 large 6144-token endpoints filling all 3 GPU GDN checkpoint slots.
+    let mut agent_a = shared_sys.clone();
+    agent_a.extend_from_slice(&make_doc(12, 4096));
+    let agent_b = make_doc(22, 6144);
+    let agent_c = make_doc(33, 6144);
+
+    assert_eq!(run_req_with_session(&mut sched, 1, agent_a, None, &tok), 0);
+    assert_eq!(run_req_with_session(&mut sched, 2, agent_b, None, &tok), 0);
+    assert_eq!(run_req_with_session(&mut sched, 3, agent_c, None, &tok), 0);
+    assert_eq!(sched.hybrid_cache.as_ref().unwrap().free_gdn_slots(), 0);
+
+    // Agent D shares `shared_sys` (2048 tokens) with Agent A and prefills across 3 chunks
+    // (`prefill_chunk = 2048`). Chunk 1 saves the 2048-token split fork; chunks 2-3 must NOT
+    // self-evict that 2048-token fork when saving Agent D's final 6128-token endpoint.
+    let mut agent_d = shared_sys.clone();
+    agent_d.extend_from_slice(&make_doc(44, 4096));
+    assert_eq!(run_req_with_session(&mut sched, 4, agent_d, None, &tok), 0);
+
+    // All mid-prefill pins must be released once Agent D finishes prefill.
+    let hc = sched.hybrid_cache.as_ref().unwrap();
+    assert_eq!(
+        hc.unpinned_gdn_slots(),
+        hc.tier_metrics().capacity,
+        "no prefill pins may remain leaked after prefill finishes"
+    );
+
+    // Agent E shares `shared_sys` -> must immediately hit the surviving 2048-token split fork!
+    let mut agent_e = shared_sys;
+    agent_e.extend_from_slice(&make_doc(55, 1024));
+    assert_eq!(
+        run_req_with_session(&mut sched, 5, agent_e, None, &tok),
+        2048
+    );
+}
+
+#[test]
+fn multi_agent_switch_with_l2_state_preserves_l1_kv_and_reuses_prefixes() {
+    let tok = dummy_tokenizer();
+    let kv = PagedKvPool::new(4096, 16, true);
+    let mut sched = ContinuousScheduler::new(kv, 8, 4, 4096, 32_768, true, 0, 0, vec![EOS_TURN])
+        .with_hybrid_prefix_cache(8, 3)
+        .with_l2_state_cache(16)
+        .with_sparse_checkpoint_policy(SparseCheckpointPolicy::sparse_default());
+
+    // Warm 5 distinct 1024-token agents (exceeding 3 GPU GDN slots -> 2 demote to L2StateCache).
+    let agents: Vec<Vec<i32>> = (0..5).map(|i| make_doc(100 + i, 1024)).collect();
+    for (i, prompt) in agents.iter().enumerate() {
+        assert_eq!(
+            run_req_with_session(&mut sched, (i + 1) as u64, prompt.clone(), None, &tok),
+            0
+        );
+    }
+    // Interleave 4 short helper calls (256 tokens each) to churn GPU GDN slots.
+    for h in 0..4 {
+        let helper = make_doc(300 + h, 256);
+        assert_eq!(
+            run_req_with_session(&mut sched, 10 + h as u64, helper, None, &tok),
+            0
+        );
+    }
+
+    // Re-querying Agent 0 and Agent 1 must promote their recurrent states from L2StateCache and
+    // achieve a 100% replay-boundary L1 KV prefix hit (1008 of 1024 tokens) with zero recompute.
+    let mut follow_0 = agents[0].clone();
+    follow_0.extend_from_slice(&[11, 12, 13, 14]);
+    let mut follow_1 = agents[1].clone();
+    follow_1.extend_from_slice(&[21, 22, 23, 24]);
+    assert_eq!(
+        run_req_with_session(&mut sched, 20, follow_0, None, &tok),
+        1008
+    );
+    assert_eq!(
+        run_req_with_session(&mut sched, 21, follow_1, None, &tok),
+        1008
+    );
+    let l2 = sched.l2_state_cache.as_ref().unwrap().metrics();
+    assert!(
+        l2.demotes >= 2 && l2.promotes >= 2,
+        "expected L2StateCache demotes ({}) and promotes ({}) >= 2",
+        l2.demotes,
+        l2.promotes
+    );
+}

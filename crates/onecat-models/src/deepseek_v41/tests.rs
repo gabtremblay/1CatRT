@@ -320,6 +320,43 @@ fn engram_pack_paths_and_parallel_rows_are_isolated() -> Result<()> {
 }
 
 #[test]
+fn exl3_hybrid_prefix_vram_cap_unstarves_dsv41_prefix_slots() {
+    let free_vram = 28u64 * 1024 * 1024 * 1024;
+    let headroom = 2_450u64 * 1024 * 1024;
+    let active_slots = 16usize;
+    let num_layers = 40usize;
+    let num_c2 = 3usize;
+    let capped = super::spec_single::exl3_hybrid_prefix_vram_cap(
+        free_vram,
+        headroom,
+        active_slots,
+        num_layers,
+        num_c2,
+        false,
+    );
+    let active_bytes = active_slots * (num_layers * 144 * 512 * 2 + num_c2 * 2 * 512 * 4);
+    let avail = (capped.saturating_sub(headroom) as usize).saturating_sub(active_bytes);
+    let slots = super::types::compute_dsv41_prefix_snapshot_slots_with_ratio(
+        true, avail, num_layers, num_c2, 0.50, None,
+    );
+    assert_eq!(
+        slots, 24,
+        "EXL3 TP4 must resolve 24 warm GPU prefix slots (enabling decode frontier)"
+    );
+
+    // Explicit env override lifts the EXL3 window cap so operators can tune slot counts.
+    let uncapped = super::spec_single::exl3_hybrid_prefix_vram_cap(
+        free_vram,
+        headroom,
+        active_slots,
+        num_layers,
+        num_c2,
+        true,
+    );
+    assert_eq!(uncapped, free_vram);
+}
+
+#[test]
 #[ignore]
 fn bench_stage3_dspark5_and_verify6() -> Result<()> {
     run_stage_verify6_and_dspark_bench("Stage3+DSpark5", 3, true)

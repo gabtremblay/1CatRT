@@ -36,6 +36,25 @@ typedef struct OnecatTieredKvPackDesc {
 OnecatStatus onecat_tiered_kv_pack_blocks(const OnecatTieredKvPackDesc* desc,
                                           OnecatStream stream);
 
+// Batched GPU-side gather/scatter across arbitrary heterogeneous 16B-aligned
+// per-item buffer segments (e.g. DeepSeek-V4.1 multi-ratio compressed KV caches
+// and sliding-window ring + C2 prefix snapshots). Replaces O(items * segments)
+// tiny cudaMemcpyAsync calls with 1 GPU kernel launch.
+typedef struct OnecatSegmentedPackDesc {
+  void* const* seg_ptrs;        // Device [num_segments] arena base pointers
+  const int32_t* seg_bytes;     // Device [num_segments] bytes per item per segment (mult of 16)
+  const int32_t* seg_offsets;   // Device [num_segments] byte offset inside packed item (mult of 16)
+  const int32_t* item_ids;      // Device [num_items] physical item indices (<0 skips)
+  void* packed_staging;         // Device [num_items, item_stride] (16B-aligned)
+  int32_t num_items;            // Number of items in this batch
+  int32_t num_segments;         // Number of heterogeneous segments per item
+  int32_t item_stride;          // Byte stride between packed items in staging (mult of 16)
+  int32_t pack_to_staging;      // 1 = arena -> staging (gather), 0 = staging -> arena (scatter)
+} OnecatSegmentedPackDesc;
+
+OnecatStatus onecat_tiered_kv_pack_segments(const OnecatSegmentedPackDesc* desc,
+                                            OnecatStream stream);
+
 // Shared layer-local GPU hot pool + compact-page pinned Host RAM descriptor.
 // Compact Host page `pb` stores contiguous [K_data | V_data | K_scales | V_scales]
 // with stride `2 * (data_bytes_per_page + scale_bytes_per_page)` bytes (mult of 16).

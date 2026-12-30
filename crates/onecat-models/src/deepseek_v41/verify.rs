@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 6-token speculative verify capture/replay, C2 rollback, & KV block copy.
 
 use anyhow::{Result, bail};
+use onecat_ops::attention as ops_attn;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mla as ops_mla;
@@ -14,11 +15,11 @@ use onecat_ops::{
 use crate::blocks::require_comm;
 use crate::{GraphCaptureDims, StepInput};
 
-use super::DeepseekV41Rank;
 use super::types::{
     DSPARK_RING_LEN, DSPARK_VERIFY_K, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES,
     DSV41_WIN_RING_LEN,
 };
+use super::{DSV41_SEGMENT_PACK_MAX_BATCH, DeepseekV41Rank, Dsv41SegmentPacker};
 
 impl DeepseekV41Rank {
     fn clear_dspark_ctx_ring_slot(&self, slot: i32, stream: OnecatStream) -> Result<()> {
@@ -148,6 +149,314 @@ impl DeepseekV41Rank {
         block_id < self.usable_kv_blocks && (block_id % dcp) == self.dcp_rank
     }
 
+    /// Lazily initializes the fused GPU segmented packer for DeepSeek-V4.1's 84 compressed KV
+    /// segments and 43 prefix-state segments (plus a 1-slot 5.64 MiB GPU bounce buffer so
+    /// `HostStateSlab` demote/promote runs in 1 kernel + 1 contiguous PCIe DMA).
+    pub(super) fn init_segment_packer_impl(
+        &self,
+        sess: &Session,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if self.segment_packer.get().is_some() || self.comp_cache_ratios.is_empty() {
+            return Ok(());
+        }
+        let mut kv_ptrs: Vec<u64> = Vec::with_capacity(self.comp_cache_ratios.len() * 4);
+        let mut kv_bytes: Vec<i32> = Vec::with_capacity(self.comp_cache_ratios.len() * 4);
+        let mut kv_offs: Vec<i32> = Vec::with_capacity(self.comp_cache_ratios.len() * 4);
+        let mut kv_off = 0usize;
+        for (i, &ratio) in self.comp_cache_ratios.iter().enumerate() {
+            let comp_bs = (self.block_size / ratio.max(1)) as usize;
+            for (buf, bytes) in [
+                (&self.comp_kv_i8[i], comp_bs * 512),
+                (&self.comp_kv_scales[i], comp_bs * 8 * 4),
+                (&self.k_idx_i8[i], comp_bs * 128),
+                (&self.k_idx_scales[i], comp_bs * 2 * 4),
+            ] {
+                if bytes == 0 || !bytes.is_multiple_of(16) || !kv_off.is_multiple_of(16) {
+                    return Ok(());
+                }
+                kv_ptrs.push(DevicePtr::from_buf(buf).as_u64());
+                kv_bytes.push(bytes as i32);
+                kv_offs.push(kv_off as i32);
+                kv_off = kv_off.saturating_add(bytes);
+            }
+        }
+        if kv_ptrs.is_empty() || !kv_off.is_multiple_of(16) {
+            return Ok(());
+        }
+
+        let ring_slot_bytes = (DSV41_WIN_RING_LEN as usize) * 512 * 2;
+        let c2_slot_bytes = 2 * 512 * 4;
+        let mut st_ptrs: Vec<u64> =
+            Vec::with_capacity(self.win_ring_caches.len() + self.c2_partial_states.len());
+        let mut st_bytes: Vec<i32> = Vec::with_capacity(st_ptrs.capacity());
+        let mut st_offs: Vec<i32> = Vec::with_capacity(st_ptrs.capacity());
+        let mut st_off = 0usize;
+        for ring in &self.win_ring_caches {
+            st_ptrs.push(DevicePtr::from_buf(ring).as_u64());
+            st_bytes.push(ring_slot_bytes as i32);
+            st_offs.push(st_off as i32);
+            st_off = st_off.saturating_add(ring_slot_bytes);
+        }
+        for c2 in &self.c2_partial_states {
+            st_ptrs.push(DevicePtr::from_buf(c2).as_u64());
+            st_bytes.push(c2_slot_bytes as i32);
+            st_offs.push(st_off as i32);
+            st_off = st_off.saturating_add(c2_slot_bytes);
+        }
+
+        let d_kv_seg_ptrs = sess.alloc_buffer(kv_ptrs.len() * 8)?;
+        let d_kv_seg_bytes = sess.alloc_buffer(kv_bytes.len() * 4)?;
+        let d_kv_seg_offsets = sess.alloc_buffer(kv_offs.len() * 4)?;
+        d_kv_seg_ptrs.copy_from_host_slice(&kv_ptrs, stream)?;
+        d_kv_seg_bytes.copy_from_host_slice(&kv_bytes, stream)?;
+        d_kv_seg_offsets.copy_from_host_slice(&kv_offs, stream)?;
+        let d_kv_item_ids = sess.alloc_zeroed(DSV41_SEGMENT_PACK_MAX_BATCH * 4, stream)?;
+
+        let (
+            d_state_seg_ptrs,
+            d_state_seg_bytes,
+            d_state_seg_offsets,
+            d_state_item_ids,
+            d_state_bounce,
+        ) = if !st_ptrs.is_empty() && st_off.is_multiple_of(16) {
+            let ptrs_buf = sess.alloc_buffer(st_ptrs.len() * 8)?;
+            let bytes_buf = sess.alloc_buffer(st_bytes.len() * 4)?;
+            let offs_buf = sess.alloc_buffer(st_offs.len() * 4)?;
+            ptrs_buf.copy_from_host_slice(&st_ptrs, stream)?;
+            bytes_buf.copy_from_host_slice(&st_bytes, stream)?;
+            offs_buf.copy_from_host_slice(&st_offs, stream)?;
+            let ids_buf = sess.alloc_zeroed(4, stream)?;
+            let bounce = sess.alloc_buffer(st_off).ok();
+            (ptrs_buf, bytes_buf, offs_buf, ids_buf, bounce)
+        } else {
+            (
+                sess.alloc_zeroed(8, stream)?,
+                sess.alloc_zeroed(4, stream)?,
+                sess.alloc_zeroed(4, stream)?,
+                sess.alloc_zeroed(4, stream)?,
+                None,
+            )
+        };
+
+        let _ = self.segment_packer.set(Dsv41SegmentPacker {
+            max_kv_batch: DSV41_SEGMENT_PACK_MAX_BATCH,
+            kv_block_bytes: kv_off,
+            num_kv_segments: kv_ptrs.len(),
+            d_kv_seg_ptrs,
+            d_kv_seg_bytes,
+            d_kv_seg_offsets,
+            d_kv_item_ids,
+            state_slot_bytes: st_off,
+            num_state_segments: st_ptrs.len(),
+            d_state_seg_ptrs,
+            d_state_seg_bytes,
+            d_state_seg_offsets,
+            d_state_item_ids,
+            d_state_bounce,
+        });
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn has_segment_packer_impl(&self) -> bool {
+        self.segment_packer.get().is_some()
+    }
+
+    pub(super) fn pack_kv_blocks_to_gpu_async_impl(
+        &self,
+        block_ids: &[usize],
+        dst_gpu: DeviceMutPtr,
+        item_stride: usize,
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        if block_ids.is_empty() {
+            ops_mem::event_record(done_event, dma_stream)?;
+            return Ok(0);
+        }
+        let packer = self
+            .segment_packer
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("DeepseekV41Rank segment_packer not initialized"))?;
+        if dst_gpu.is_null()
+            || item_stride < packer.kv_block_bytes
+            || !item_stride.is_multiple_of(16)
+        {
+            bail!(
+                "DeepseekV41Rank::pack_kv_blocks_to_gpu_async: invalid dst_gpu or item_stride {item_stride}"
+            );
+        }
+        let dcp = self.dcp_size.max(1);
+        let mut phys_ids = [0i32; DSV41_SEGMENT_PACK_MAX_BATCH];
+        let mut processed = 0usize;
+        for chunk in block_ids.chunks(packer.max_kv_batch) {
+            let n = chunk.len();
+            for (i, &bid) in chunk.iter().enumerate() {
+                if !self.owns_kv_block_impl(bid) {
+                    bail!("DeepseekV41Rank::pack_kv_blocks_to_gpu_async: unowned block_id {bid}");
+                }
+                phys_ids[i] = (bid / dcp) as i32;
+            }
+            packer
+                .d_kv_item_ids
+                .copy_from_host_slice(&phys_ids[..n], dma_stream)?;
+            ops_attn::tiered_kv_pack_segments_gather(
+                DevicePtr::from_buf(&packer.d_kv_seg_ptrs),
+                DevicePtr::from_buf(&packer.d_kv_seg_bytes),
+                DevicePtr::from_buf(&packer.d_kv_seg_offsets),
+                DevicePtr::from_buf(&packer.d_kv_item_ids),
+                dst_gpu.byte_add(processed * item_stride),
+                n as i32,
+                packer.num_kv_segments as i32,
+                item_stride as i32,
+                dma_stream,
+            )?;
+            processed += n;
+        }
+        ops_mem::event_record(done_event, dma_stream)?;
+        Ok(processed * packer.kv_block_bytes)
+    }
+
+    pub(super) fn unpack_kv_blocks_from_gpu_async_impl(
+        &self,
+        src_gpu: DevicePtr,
+        block_ids: &[usize],
+        item_stride: usize,
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        if block_ids.is_empty() {
+            ops_mem::event_record(done_event, dma_stream)?;
+            return Ok(0);
+        }
+        let packer = self
+            .segment_packer
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("DeepseekV41Rank segment_packer not initialized"))?;
+        if src_gpu.is_null()
+            || item_stride < packer.kv_block_bytes
+            || !item_stride.is_multiple_of(16)
+        {
+            bail!(
+                "DeepseekV41Rank::unpack_kv_blocks_from_gpu_async: invalid src_gpu or item_stride {item_stride}"
+            );
+        }
+        let dcp = self.dcp_size.max(1);
+        let mut phys_ids = [0i32; DSV41_SEGMENT_PACK_MAX_BATCH];
+        let mut processed = 0usize;
+        for chunk in block_ids.chunks(packer.max_kv_batch) {
+            let n = chunk.len();
+            for (i, &bid) in chunk.iter().enumerate() {
+                if !self.owns_kv_block_impl(bid) {
+                    bail!(
+                        "DeepseekV41Rank::unpack_kv_blocks_from_gpu_async: unowned block_id {bid}"
+                    );
+                }
+                phys_ids[i] = (bid / dcp) as i32;
+            }
+            packer
+                .d_kv_item_ids
+                .copy_from_host_slice(&phys_ids[..n], dma_stream)?;
+            ops_attn::tiered_kv_pack_segments_scatter(
+                DevicePtr::from_buf(&packer.d_kv_seg_ptrs),
+                DevicePtr::from_buf(&packer.d_kv_seg_bytes),
+                DevicePtr::from_buf(&packer.d_kv_seg_offsets),
+                DevicePtr::from_buf(&packer.d_kv_item_ids),
+                src_gpu.byte_add(processed * item_stride),
+                n as i32,
+                packer.num_kv_segments as i32,
+                item_stride as i32,
+                dma_stream,
+            )?;
+            processed += n;
+        }
+        ops_mem::event_record(done_event, dma_stream)?;
+        Ok(processed * packer.kv_block_bytes)
+    }
+
+    pub(super) fn pack_prefix_state_slot_to_gpu_async_impl(
+        &self,
+        slot: usize,
+        dst_gpu: DeviceMutPtr,
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        let total_bytes = self.prefix_state_host_bytes_per_slot();
+        if total_bytes == 0 {
+            ops_mem::event_record(done_event, dma_stream)?;
+            return Ok(0);
+        }
+        let packer = self
+            .segment_packer
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("DeepseekV41Rank segment_packer not initialized"))?;
+        let total_slots = (self.prefix_slot_start as usize) + self.num_prefix_slots;
+        if slot >= total_slots || dst_gpu.is_null() || packer.num_state_segments == 0 {
+            bail!(
+                "DeepseekV41Rank::pack_prefix_state_slot_to_gpu_async: invalid slot {slot}/{total_slots}"
+            );
+        }
+        let slot_id = [slot as i32];
+        packer
+            .d_state_item_ids
+            .copy_from_host_slice(&slot_id, dma_stream)?;
+        ops_attn::tiered_kv_pack_segments_gather(
+            DevicePtr::from_buf(&packer.d_state_seg_ptrs),
+            DevicePtr::from_buf(&packer.d_state_seg_bytes),
+            DevicePtr::from_buf(&packer.d_state_seg_offsets),
+            DevicePtr::from_buf(&packer.d_state_item_ids),
+            dst_gpu,
+            1,
+            packer.num_state_segments as i32,
+            packer.state_slot_bytes as i32,
+            dma_stream,
+        )?;
+        ops_mem::event_record(done_event, dma_stream)?;
+        Ok(packer.state_slot_bytes)
+    }
+
+    pub(super) fn unpack_prefix_state_slot_from_gpu_async_impl(
+        &self,
+        src_gpu: DevicePtr,
+        slot: usize,
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        let total_bytes = self.prefix_state_host_bytes_per_slot();
+        if total_bytes == 0 {
+            ops_mem::event_record(done_event, dma_stream)?;
+            return Ok(0);
+        }
+        let packer = self
+            .segment_packer
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("DeepseekV41Rank segment_packer not initialized"))?;
+        let total_slots = (self.prefix_slot_start as usize) + self.num_prefix_slots;
+        if slot >= total_slots || src_gpu.is_null() || packer.num_state_segments == 0 {
+            bail!(
+                "DeepseekV41Rank::unpack_prefix_state_slot_from_gpu_async: invalid slot {slot}/{total_slots}"
+            );
+        }
+        let slot_id = [slot as i32];
+        packer
+            .d_state_item_ids
+            .copy_from_host_slice(&slot_id, dma_stream)?;
+        ops_attn::tiered_kv_pack_segments_scatter(
+            DevicePtr::from_buf(&packer.d_state_seg_ptrs),
+            DevicePtr::from_buf(&packer.d_state_seg_bytes),
+            DevicePtr::from_buf(&packer.d_state_seg_offsets),
+            DevicePtr::from_buf(&packer.d_state_item_ids),
+            src_gpu,
+            1,
+            packer.num_state_segments as i32,
+            packer.state_slot_bytes as i32,
+            dma_stream,
+        )?;
+        ops_mem::event_record(done_event, dma_stream)?;
+        Ok(packer.state_slot_bytes)
+    }
+
     pub(super) fn evict_kv_block_to_host_async_impl(
         &self,
         block_id: usize,
@@ -250,6 +559,35 @@ impl DeepseekV41Rank {
                 "DeepseekV41Rank::evict_prefix_state_slot_to_host_async: invalid slot {slot}/{total_slots}"
             );
         }
+        if let Some(packer) = self.segment_packer.get()
+            && let Some(d_bounce) = &packer.d_state_bounce
+            && packer.num_state_segments > 0
+            && packer.state_slot_bytes == total_bytes
+        {
+            let slot_id = [slot as i32];
+            packer
+                .d_state_item_ids
+                .copy_from_host_slice(&slot_id, dma_stream)?;
+            ops_attn::tiered_kv_pack_segments_gather(
+                DevicePtr::from_buf(&packer.d_state_seg_ptrs),
+                DevicePtr::from_buf(&packer.d_state_seg_bytes),
+                DevicePtr::from_buf(&packer.d_state_seg_offsets),
+                DevicePtr::from_buf(&packer.d_state_item_ids),
+                DeviceMutPtr::from_buf(d_bounce),
+                1,
+                packer.num_state_segments as i32,
+                total_bytes as i32,
+                dma_stream,
+            )?;
+            ops_mem::memcpy_d2h_host_async(
+                dst_host_buf,
+                DevicePtr::from_buf(d_bounce),
+                total_bytes,
+                dma_stream,
+            )?;
+            ops_mem::event_record(done_event, dma_stream)?;
+            return Ok(total_bytes);
+        }
         let ring_slot_bytes = (DSV41_WIN_RING_LEN as usize) * 512 * 2;
         let c2_slot_bytes = 2 * 512 * 4;
         let mut off = 0usize;
@@ -292,6 +630,35 @@ impl DeepseekV41Rank {
             bail!(
                 "DeepseekV41Rank::prefetch_prefix_state_slot_from_host_async: invalid slot {slot}/{total_slots}"
             );
+        }
+        if let Some(packer) = self.segment_packer.get()
+            && let Some(d_bounce) = &packer.d_state_bounce
+            && packer.num_state_segments > 0
+            && packer.state_slot_bytes == total_bytes
+        {
+            ops_mem::memcpy_h2d_host_async(
+                DeviceMutPtr::from_buf(d_bounce),
+                src_host_buf,
+                total_bytes,
+                dma_stream,
+            )?;
+            let slot_id = [slot as i32];
+            packer
+                .d_state_item_ids
+                .copy_from_host_slice(&slot_id, dma_stream)?;
+            ops_attn::tiered_kv_pack_segments_scatter(
+                DevicePtr::from_buf(&packer.d_state_seg_ptrs),
+                DevicePtr::from_buf(&packer.d_state_seg_bytes),
+                DevicePtr::from_buf(&packer.d_state_seg_offsets),
+                DevicePtr::from_buf(&packer.d_state_item_ids),
+                DevicePtr::from_buf(d_bounce),
+                1,
+                packer.num_state_segments as i32,
+                total_bytes as i32,
+                dma_stream,
+            )?;
+            ops_mem::event_record(done_event, dma_stream)?;
+            return Ok(total_bytes);
         }
         let ring_slot_bytes = (DSV41_WIN_RING_LEN as usize) * 512 * 2;
         let c2_slot_bytes = 2 * 512 * 4;

@@ -433,7 +433,8 @@ impl ContinuousScheduler {
     pub(super) fn free_finished_seqs(&mut self, finished_ids: &[u64]) {
         for &fid in finished_ids {
             if let Some(pos) = self.running.iter().position(|s| s.req.id == fid) {
-                let seq = self.running.remove(pos);
+                let mut seq = self.running.remove(pos);
+                self.release_prefill_pinned_checkpoints(&mut seq.prefill_pinned_checkpoints);
                 let Some(mut seq) = self.try_hold_finished_prefill(seq) else {
                     continue;
                 };
@@ -637,6 +638,7 @@ impl ContinuousScheduler {
         }
 
         self.commit_pending_gdn_saves(&scheduled.pending_gdn_saves);
+        self.release_completed_prefill_pins();
         self.queue_prompt_tail_saves(&scheduled.deferred_tail_saves);
         self.free_finished_seqs(&finished_ids);
         (stats, deferred)

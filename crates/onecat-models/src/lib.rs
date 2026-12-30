@@ -22,7 +22,9 @@ use std::sync::Barrier;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Result, bail};
-use onecat_ops::{Comm, Event, GraphCache, HostMutPtr, HostPtr, OnecatStream, Session};
+use onecat_ops::{
+    Comm, DeviceMutPtr, DevicePtr, Event, GraphCache, HostMutPtr, HostPtr, OnecatStream, Session,
+};
 use onecat_plan::{AccelerationProfile, ModelConfig, ModelFamily, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 
@@ -534,6 +536,60 @@ pub trait ModelRunner: Send {
     /// Lazily initializes GPU `page_first` staging buffers for batched L2 HiCache DMA.
     fn init_hicache_packer(&mut self, _sess: &Session, _stream: OnecatStream) -> Result<()> {
         Ok(())
+    }
+
+    /// Returns `true` when this runner can pack/unpack KV blocks and prefix states directly
+    /// into/from caller-owned GPU staging buffers (for GPU-Direct NVMe Cold KV).
+    fn supports_gpu_direct_kv_pack(&self) -> bool {
+        false
+    }
+
+    /// Packs `block_ids` from this rank's L1 KV arena into contiguous GPU staging
+    /// `[block_ids.len(), item_stride]` in one fused kernel launch on `dma_stream`.
+    fn pack_kv_blocks_to_gpu_async(
+        &self,
+        _block_ids: &[usize],
+        _dst_gpu: DeviceMutPtr,
+        _item_stride: usize,
+        _dma_stream: OnecatStream,
+        _done_event: &Event,
+    ) -> Result<usize> {
+        bail!("pack_kv_blocks_to_gpu_async not supported by this ModelRunner")
+    }
+
+    /// Unpacks `block_ids` from contiguous GPU staging `[block_ids.len(), item_stride]`
+    /// into this rank's L1 KV arena in one fused kernel launch on `dma_stream`.
+    fn unpack_kv_blocks_from_gpu_async(
+        &self,
+        _src_gpu: DevicePtr,
+        _block_ids: &[usize],
+        _item_stride: usize,
+        _dma_stream: OnecatStream,
+        _done_event: &Event,
+    ) -> Result<usize> {
+        bail!("unpack_kv_blocks_from_gpu_async not supported by this ModelRunner")
+    }
+
+    /// Packs one GPU prefix-state checkpoint slot into contiguous GPU staging on `dma_stream`.
+    fn pack_gdn_slot_to_gpu_async(
+        &self,
+        _slot: usize,
+        _dst_gpu: DeviceMutPtr,
+        _dma_stream: OnecatStream,
+        _done_event: &Event,
+    ) -> Result<usize> {
+        bail!("pack_gdn_slot_to_gpu_async not supported by this ModelRunner")
+    }
+
+    /// Unpacks one GPU prefix-state checkpoint slot from contiguous GPU staging on `dma_stream`.
+    fn unpack_gdn_slot_from_gpu_async(
+        &self,
+        _src_gpu: DevicePtr,
+        _slot: usize,
+        _dma_stream: OnecatStream,
+        _done_event: &Event,
+    ) -> Result<usize> {
+        bail!("unpack_gdn_slot_from_gpu_async not supported by this ModelRunner")
     }
 
     /// Batched `page_first` L1->L2 eviction across `ops` (`(block_id, dst_host_buf)`).
