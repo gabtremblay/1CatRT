@@ -8,7 +8,7 @@
 - **EXL3 hybrid packer & SM70 kernels** — pure-Rust packer + fused EXL3 decode/prefill kernels for 2.5–3.0 bpw MoE on Volta.
 - **Strata tiered MoE & GPU doorbell** — frequency-guided hot/cold VRAM tiering, async swapping, and split-graph Engram overlap.
 - **AVX-512 & AVX2+FMA+F16C CPU pool** — vectorized cold-expert offload (`K2=5/6` specialized), runtime ISA selector, tiny-`m` prefill offload, and CCD-aware core pinning.
-- **Raw-NVMe MFlashKV** — pluggable GPU-Direct bridge for raw-NVMe Engram tables and Partition C Cold KV with L2 state offload.
+- **Raw-NVMe MFlashKV** — requires [MFlashKV-PLE-sm70-plus](https://github.com/inscora-oss/MFlashKV-PLE-sm70-plus) (see [setup guide](docs/mflashkv-raw-nvme.md)); pluggable GPU-Direct bridge for raw-NVMe Engram tables and Partition C Cold KV with L2 state offload.
 - **Vision from host RAM + CPU** — DeepSeek-V4.1 ViT+Aligner weights stay in shared host RAM (with on-demand streaming), keeping VRAM free for MoE and KV.
 - **PCIe collectives & DSpark-5** — H-MX8-CE / P2P-gated LL-AR+mHC and single-node MTP/DSpark speculation.
 
