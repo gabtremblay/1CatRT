@@ -533,4 +533,47 @@ Thanks to [@yangzhuxinyzx](https://github.com/yangzhuxinyzx), [@TCat2003](https:
 
 [Discord](https://discord.gg/JXg75npf3e) · [GitHub Issues](https://github.com/1CatAI/1CatRT/issues) · [Contributing](CONTRIBUTING.md) · [MITNC-1.0](LICENSE) · [Third-party notices](NOTICE)
 
+## Addendum: `tp4-pcie` Fork Launch Command
+
+This fork (`tp4-pcie`) adds single-node **4 × V100 PCIe DeepSeek-V4.1 EXL3** support with tiered hot/cold MoE (Strata + GPU doorbell), raw-NVMe **MFlashKV** Engram & Cold KV, ViT host offload, PCIe collectives, CCD-aware core pinning, and an **AVX2+FMA+F16C** cold-expert CPU backend alongside AVX-512 BF16.
+
+To launch `onecat serve` with all fork features enabled (adjust mount paths as needed):
+
+```bash
+docker run -d --name onecat-dsv41 \
+  --gpus all --network host --ipc host --restart unless-stopped \
+  --ulimit memlock=-1:-1 --cap-add SYS_ADMIN --cap-add IPC_LOCK --cap-add SYS_RAWIO \
+  --device /dev/mflashkv_target:/dev/mflashkv_target \
+  -v /path/to/mflashkv:/mflashkv \
+  -v /path/to/1CatRT:/src \
+  -v /path/to/work:/work \
+  -e LD_LIBRARY_PATH=/src/build/cpp:/mflashkv \
+  -e ONECAT_MFLASHKV_LIB=/mflashkv/libmflashkv_bridge.so \
+  -e ONECAT_COLD_KV_MFLASHKV=1 \
+  -e ONECAT_ENGRAM_DIR=/work/engram_backup \
+  -e ONECAT_ENGRAM_HASH_PATH=/src/engram/engram_hash.safetensors \
+  -e ONECAT_EXL3_FREQ_JSON=/work/stage2_v2/expert_frequencies_131k.json \
+  -e ONECAT_EXL3_CPU_ISA=auto \
+  -e ONECAT_EXL3_AVX2_PREFILL_MAX_M=3 \
+  -e RUST_LOG=info \
+  nvidia/cuda:12.9.1-devel-ubuntu24.04 \
+  /src/crates/target/release/onecat serve \
+    --model /src/packs/dsv41_exl3_25bpw_tp4 \
+    --served-name deepseek-v41 \
+    --host 0.0.0.0 --port 8080 \
+    --mtp-steps 2 \
+    --prefill-chunk 12288 \
+    --max-concurrency 8 \
+    --l3-nvme-gb 0 --hicache-gb 0
+```
+
+| Environment variable | Values / Default | Purpose |
+| --- | --- | --- |
+| `ONECAT_MFLASHKV_LIB` | path to `libmflashkv_bridge.so` | Loads the dynamic MFlashKV bridge for raw-NVMe Engram and Cold KV. |
+| `ONECAT_COLD_KV_MFLASHKV` | `1` | Routes Partition C Cold KV through GPU-Direct MFlashKV (keep `--l3-nvme-gb 0 --hicache-gb 0`). |
+| `ONECAT_ENGRAM_DIR` / `ONECAT_ENGRAM_HASH_PATH` | paths | Engram backup directory and hash table safetensors. |
+| `ONECAT_EXL3_FREQ_JSON` | path | Expert frequency profile for Strata hot/cold VRAM tiering. |
+| `ONECAT_EXL3_CPU_ISA` | `auto` \| `avx512` \| `avx2` \| `scalar` | Selects the cold-expert CPU kernel (`auto` picks AVX-512 BF16 if available, else AVX2+FMA+F16C). |
+| `ONECAT_EXL3_AVX2_PREFILL_MAX_M` | `3` (default; `0` disables) | Max tokens/expert offloaded to AVX2 during prefill to avoid PCIe transfers on tiny cold experts. |
+
 <!-- 1CatAI modified this guide for the 1CatRT distribution. See LICENSE and NOTICE. -->
