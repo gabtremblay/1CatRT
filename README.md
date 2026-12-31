@@ -42,14 +42,14 @@ docker run -d --name onecat-dsv41 \
     --l3-nvme-gb 0 --hicache-gb 0
 ```
 
-| Environment variable | Values / Default | Purpose |
-| --- | --- | --- |
-| `ONECAT_MFLASHKV_LIB` | path to `libmflashkv_bridge.so` | Loads the dynamic MFlashKV bridge for raw-NVMe Engram and Cold KV. |
-| `ONECAT_COLD_KV_MFLASHKV` | `1` | Routes Partition C Cold KV through GPU-Direct MFlashKV (keep `--l3-nvme-gb 0 --hicache-gb 0`). |
-| `ONECAT_ENGRAM_DIR` / `ONECAT_ENGRAM_HASH_PATH` | paths | Engram backup directory and hash table safetensors. |
-| `ONECAT_EXL3_FREQ_JSON` | path | Expert frequency profile for Strata hot/cold VRAM tiering. |
-| `ONECAT_EXL3_CPU_ISA` | `auto` \| `avx512` \| `avx2` \| `scalar` | Selects the cold-expert CPU kernel (`auto` picks AVX-512 BF16 if available, else AVX2+FMA+F16C). |
-| `ONECAT_EXL3_AVX2_PREFILL_MAX_M` | `3` (default; `0` disables) | Max tokens/expert offloaded to AVX2 during prefill to avoid PCIe transfers on tiny cold experts. |
+| Environment variable | Values / Default | Required / Auto-computed? | Purpose |
+| --- | --- | --- | --- |
+| `ONECAT_MFLASHKV_LIB` | path to `libmflashkv_bridge.so` | **Optional** (auto-found in `/usr/local/lib` or `LD_LIBRARY_PATH`; built from `MFlashKV-PLE-sm70-plus`) | Loads the dynamic MFlashKV bridge for raw-NVMe Engram and Cold KV. |
+| `ONECAT_COLD_KV_MFLASHKV` | `1` (default `0`) | **Opt-in** (not auto-enabled) | Routes Partition C Cold KV through GPU-Direct MFlashKV on `/dev/mflashkv_target` (keep `--l3-nvme-gb 0 --hicache-gb 0`). |
+| `ONECAT_ENGRAM_DIR` / `ONECAT_ENGRAM_HASH_PATH` | paths | **Optional if in model dir** (generated once via `onecat engram`, not auto-built by `serve`) | Points to the Engram manifest directory and `engram_hash.safetensors` (see [setup guide](docs/mflashkv-raw-nvme.md)). |
+| `ONECAT_EXL3_FREQ_JSON` | path | **Optional** (not auto-computed; falls back to uniform split + live Strata swapping) | Offline expert-routing frequency profile (`expert_freq.json`) to pre-place hot experts in VRAM at boot. |
+| `ONECAT_EXL3_CPU_ISA` | `auto` \| `avx512` \| `avx2` \| `scalar` | **Auto-detected** (default `auto`) | Picks the cold-expert CPU kernel (`auto` selects AVX-512 BF16 if present, else AVX2+FMA+F16C, else scalar). |
+| `ONECAT_EXL3_AVX2_PREFILL_MAX_M` | `3` (default; `0` disables) | **Auto-active on AVX2** (default `3`) | Max tokens/expert offloaded to AVX2 during prefill to avoid PCIe transfers on tiny cold experts. |
 
 ---
 
