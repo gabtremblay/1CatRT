@@ -2,6 +2,8 @@
 
 **vs. upstream 1CatRT:** Enables running **DeepSeek-V4.1 (763B EXL3)** on a **single 4 × V100 32 GB PCIe node** (instead of a 12–16 GPU SXM2 rack) with tiered VRAM/CPU/NVMe offloading and PCIe collectives.
 
+**Reference throughput (4 × V100 32 GB PCIe, 2.54 bpw):** ~32–33 tok/s decode (C=1; ~90 tok/s agg. at C=8), ~800–1,380 tok/s cold prefill (3.5K–28K), ~0.9 s short-prompt TTFT.
+
 **Branch features:**
 - **EXL3 hybrid packer & SM70 kernels** — pure-Rust packer + fused EXL3 decode/prefill kernels for 2.5–3.0 bpw MoE on Volta.
 - **Strata tiered MoE & GPU doorbell** — frequency-guided hot/cold VRAM tiering, async swapping, and split-graph Engram overlap.
