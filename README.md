@@ -9,7 +9,8 @@
 - **Strata tiered MoE & GPU doorbell** — frequency-guided hot/cold VRAM tiering, async swapping, and split-graph Engram overlap.
 - **AVX-512 & AVX2+FMA+F16C CPU pool** — vectorized cold-expert offload (`K2=5/6` specialized), runtime ISA selector, tiny-`m` prefill offload, and CCD-aware core pinning.
 - **Raw-NVMe MFlashKV** — pluggable GPU-Direct bridge for raw-NVMe Engram tables and Partition C Cold KV with L2 state offload.
-- **PCIe collectives, ViT host offload & DSpark-5** — H-MX8-CE / P2P-gated LL-AR+mHC, shared-RAM ViT+Aligner streaming, and single-node MTP/DSpark speculation.
+- **Vision from host RAM + CPU** — DeepSeek-V4.1 ViT+Aligner weights stay in shared host RAM (with on-demand streaming), keeping VRAM free for MoE and KV.
+- **PCIe collectives & DSpark-5** — H-MX8-CE / P2P-gated LL-AR+mHC and single-node MTP/DSpark speculation.
 
 To launch `onecat serve` with all fork features enabled (adjust mount paths as needed):
 
