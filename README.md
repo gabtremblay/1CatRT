@@ -1,6 +1,13 @@
 ## Addendum: `tp4-pcie` Fork Launch Command
 
-This fork (`tp4-pcie`) adds single-node **4 × V100 PCIe DeepSeek-V4.1 EXL3** support with tiered hot/cold MoE (Strata + GPU doorbell), raw-NVMe **MFlashKV** Engram & Cold KV, ViT host offload, PCIe collectives, CCD-aware core pinning, and an **AVX2+FMA+F16C** cold-expert CPU backend alongside AVX-512 BF16.
+**vs. upstream 1CatRT:** Enables running **DeepSeek-V4.1 (763B EXL3)** on a **single 4 × V100 32 GB PCIe node** (instead of a 12–16 GPU SXM2 rack) with tiered VRAM/CPU/NVMe offloading and PCIe collectives.
+
+**Branch features:**
+- **EXL3 hybrid packer & SM70 kernels** — pure-Rust packer + fused EXL3 decode/prefill kernels for 2.5–3.0 bpw MoE on Volta.
+- **Strata tiered MoE & GPU doorbell** — frequency-guided hot/cold VRAM tiering, async swapping, and split-graph Engram overlap.
+- **AVX-512 & AVX2+FMA+F16C CPU pool** — vectorized cold-expert offload (`K2=5/6` specialized), runtime ISA selector, tiny-`m` prefill offload, and CCD-aware core pinning.
+- **Raw-NVMe MFlashKV** — pluggable GPU-Direct bridge for raw-NVMe Engram tables and Partition C Cold KV with L2 state offload.
+- **PCIe collectives, ViT host offload & DSpark-5** — H-MX8-CE / P2P-gated LL-AR+mHC, shared-RAM ViT+Aligner streaming, and single-node MTP/DSpark speculation.
 
 To launch `onecat serve` with all fork features enabled (adjust mount paths as needed):
 
