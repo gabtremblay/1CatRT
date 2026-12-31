@@ -480,33 +480,80 @@ static void dispatch_w2_scalar(ColdMoeJob& job, int tid, int n_threads) {
   }
 }
 
-static const CpuKernelOps* select_cpu_ops() noexcept {
-  static const CpuKernelOps* const kSelected = []() -> const CpuKernelOps* {
+static const CpuKernelOps* get_scalar_ops() noexcept {
+  static constexpr CpuKernelOps kScalarOps = {
+      &run_prep_slice_scalar,
+      &dispatch_w13_scalar,
+      &run_w13_epilogue_slice_scalar,
+      &dispatch_w2_scalar,
+      false,
+      ONECAT_EXL3_CPU_ISA_SCALAR,
+  };
+  return &kScalarOps;
+}
+
+static bool host_supports_avx512_bf16() noexcept {
+  static const bool kSupported = []() -> bool {
 #if defined(__x86_64__) || defined(_M_X64)
 #if defined(__GNUC__) || defined(__clang__)
     __builtin_cpu_init();
-    if (__builtin_cpu_supports("avx512f") &&
-        __builtin_cpu_supports("avx512bw") &&
-        __builtin_cpu_supports("avx512vl") &&
-        __builtin_cpu_supports("avx512vnni") &&
-        __builtin_cpu_supports("avx512vbmi2") &&
-        __builtin_cpu_supports("avx512bf16") &&
-        __builtin_cpu_supports("f16c") &&
-        __builtin_cpu_supports("fma")) {
-      return get_avx512_bf16_ops();
-    }
+    return __builtin_cpu_supports("avx512f") &&
+           __builtin_cpu_supports("avx512bw") &&
+           __builtin_cpu_supports("avx512vl") &&
+           __builtin_cpu_supports("avx512vnni") &&
+           __builtin_cpu_supports("avx512vbmi2") &&
+           __builtin_cpu_supports("avx512bf16") &&
+           __builtin_cpu_supports("f16c") &&
+           __builtin_cpu_supports("fma");
 #endif
 #endif
-    static constexpr CpuKernelOps kScalarOps = {
-        &run_prep_slice_scalar,
-        &dispatch_w13_scalar,
-        &run_w13_epilogue_slice_scalar,
-        &dispatch_w2_scalar,
-        false,
-    };
-    return &kScalarOps;
+    return false;
   }();
-  return kSelected;
+  return kSupported;
+}
+
+static bool host_supports_avx2_fma() noexcept {
+  static const bool kSupported = []() -> bool {
+#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") &&
+           __builtin_cpu_supports("f16c") &&
+           __builtin_cpu_supports("fma");
+#endif
+#endif
+    return false;
+  }();
+  return kSupported;
+}
+
+static const CpuKernelOps* select_cpu_ops_for_mode(int32_t isa_mode) noexcept {
+  switch (isa_mode) {
+    case ONECAT_EXL3_CPU_ISA_AUTO:
+#if defined(__x86_64__) || defined(_M_X64)
+      if (host_supports_avx512_bf16()) return get_avx512_bf16_ops();
+      if (host_supports_avx2_fma()) return get_avx2_fma_ops();
+#endif
+      return get_scalar_ops();
+    case ONECAT_EXL3_CPU_ISA_AVX512_BF16:
+#if defined(__x86_64__) || defined(_M_X64)
+      if (host_supports_avx512_bf16()) return get_avx512_bf16_ops();
+#endif
+      return nullptr;
+    case ONECAT_EXL3_CPU_ISA_AVX2_FMA:
+#if defined(__x86_64__) || defined(_M_X64)
+      if (host_supports_avx2_fma()) return get_avx2_fma_ops();
+#endif
+      return nullptr;
+    case ONECAT_EXL3_CPU_ISA_SCALAR:
+      return get_scalar_ops();
+    default:
+      return nullptr;
+  }
+}
+
+static const CpuKernelOps* select_cpu_ops() noexcept {
+  return select_cpu_ops_for_mode(ONECAT_EXL3_CPU_ISA_AUTO);
 }
 
 static bool is_valid_k2(int32_t k2) noexcept {
@@ -521,6 +568,10 @@ struct OnecatMoeExl3CpuPoolImpl {
       : ops(ops_in) {}
 
   ~OnecatMoeExl3CpuPoolImpl() { shutdown(); }
+
+  int32_t isa_id() const noexcept {
+    return ops != nullptr ? ops->isa_id : ONECAT_EXL3_CPU_ISA_SCALAR;
+  }
 
   void configure(int num_threads, const std::vector<int>& cpu_ids, int decode_threads) {
     std::lock_guard<std::mutex> lk(mu_);
@@ -1130,20 +1181,28 @@ struct OnecatMoeExl3CpuPoolImpl {
 
 extern "C" {
 
-OnecatStatus onecat_moe_exl3_cpu_pool_create(
-    const OnecatMoeExl3CpuPoolConfigDesc* cfg, OnecatMoeExl3CpuPool* out_pool) {
+OnecatStatus onecat_moe_exl3_cpu_pool_create_with_isa(
+    const OnecatMoeExl3CpuPoolConfigDesc* cfg,
+    int32_t isa_mode,
+    OnecatMoeExl3CpuPool* out_pool) {
   if (cfg == nullptr || out_pool == nullptr) {
-    onecat::detail::set_last_error("onecat_moe_exl3_cpu_pool_create: null argument");
+    onecat::detail::set_last_error("onecat_moe_exl3_cpu_pool_create_with_isa: null argument");
     return ONECAT_ERR_INVALID_ARG;
   }
   if (cfg->num_threads <= 0 || cfg->num_cpu_ids < 0 ||
       (cfg->num_cpu_ids > 0 && cfg->cpu_ids == nullptr)) {
-    onecat::detail::set_last_error("onecat_moe_exl3_cpu_pool_create: invalid config");
+    onecat::detail::set_last_error("onecat_moe_exl3_cpu_pool_create_with_isa: invalid config");
     return ONECAT_ERR_INVALID_ARG;
   }
-  auto* pool = new (std::nothrow) OnecatMoeExl3CpuPoolImpl(onecat::exl3_cpu::select_cpu_ops());
+  const auto* ops = onecat::exl3_cpu::select_cpu_ops_for_mode(isa_mode);
+  if (ops == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_moe_exl3_cpu_pool_create_with_isa: requested CPU ISA is unsupported on this host");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  auto* pool = new (std::nothrow) OnecatMoeExl3CpuPoolImpl(ops);
   if (pool == nullptr) {
-    onecat::detail::set_last_error("onecat_moe_exl3_cpu_pool_create: allocation failed");
+    onecat::detail::set_last_error("onecat_moe_exl3_cpu_pool_create_with_isa: allocation failed");
     return ONECAT_ERR_OOM;
   }
   std::vector<int> ids;
@@ -1153,6 +1212,16 @@ OnecatStatus onecat_moe_exl3_cpu_pool_create(
   pool->configure(cfg->num_threads, ids, cfg->decode_threads);
   *out_pool = pool;
   return ONECAT_OK;
+}
+
+OnecatStatus onecat_moe_exl3_cpu_pool_create(
+    const OnecatMoeExl3CpuPoolConfigDesc* cfg, OnecatMoeExl3CpuPool* out_pool) {
+  return onecat_moe_exl3_cpu_pool_create_with_isa(cfg, ONECAT_EXL3_CPU_ISA_AUTO, out_pool);
+}
+
+int32_t onecat_moe_exl3_cpu_pool_isa(OnecatMoeExl3CpuPool pool) {
+  if (pool == nullptr) return ONECAT_EXL3_CPU_ISA_SCALAR;
+  return pool->isa_id();
 }
 
 void onecat_moe_exl3_cpu_pool_destroy(OnecatMoeExl3CpuPool pool) {

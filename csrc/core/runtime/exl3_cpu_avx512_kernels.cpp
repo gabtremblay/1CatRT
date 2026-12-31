@@ -1047,6 +1047,7 @@ const CpuKernelOps* get_avx512_bf16_ops() noexcept {
       &run_w13_epilogue_slice_avx512,
       &dispatch_w2_avx512,
       true,
+      1,
   };
   return &kOps;
 }

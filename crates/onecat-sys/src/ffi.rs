@@ -10750,6 +10750,12 @@ crate::onecat_ffi_dispatch! {
         cfg: *const OnecatMoeExl3CpuPoolConfigDesc,
         out_pool: *mut OnecatMoeExl3CpuPool,
     ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_cpu_pool_create_with_isa(
+        cfg: *const OnecatMoeExl3CpuPoolConfigDesc,
+        isa_mode: i32,
+        out_pool: *mut OnecatMoeExl3CpuPool,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_cpu_pool_isa(pool: OnecatMoeExl3CpuPool) -> i32;
     pub fn onecat_moe_exl3_cpu_pool_destroy(pool: OnecatMoeExl3CpuPool);
     pub fn onecat_moe_exl3_cpu_pool_register_layer(
         pool: OnecatMoeExl3CpuPool,

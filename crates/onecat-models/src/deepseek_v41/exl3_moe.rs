@@ -204,11 +204,9 @@ impl DeepseekV41Rank {
         let overlap_x_d2h = !can_doorbell
             && (active_tokens <= EXL3_DUAL_LANE_MAX_TOKENS
                 || (active_tokens <= 256
-                    && ops_exl3::cpu_has_avx512_bf16()
-                    && self
-                        .exl3_bank
-                        .as_ref()
-                        .is_some_and(|b| (active_tokens as usize) <= b.prefill_cpu_max_n)));
+                    && self.exl3_bank.as_ref().is_some_and(|b| {
+                        b.prefill_cpu_enabled() && (active_tokens as usize) <= b.prefill_cpu_max_n
+                    })));
         if overlap_x_d2h && let Some(bank) = self.exl3_bank.as_mut() {
             ops_mem::event_record(&bank.ev_prefill_start, stream)?;
             ops_mem::stream_wait_event(bank.h2d_stream.raw(), &bank.ev_prefill_start)?;

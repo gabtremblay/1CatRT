@@ -54,11 +54,17 @@ set(ONECAT_RUNTIME_SRCS
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
   list(APPEND ONECAT_RUNTIME_SRCS
     "${ONECAT_CORE_DIR}/runtime/exl3_cpu_avx512_kernels.cpp"
+    "${ONECAT_CORE_DIR}/runtime/exl3_cpu_avx2_kernels.cpp"
   )
   set_source_files_properties(
     "${ONECAT_CORE_DIR}/runtime/exl3_cpu_avx512_kernels.cpp"
     PROPERTIES COMPILE_OPTIONS
       "-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni;-mavx512vbmi2;-mavx512bf16;-mf16c;-mfma"
+  )
+  set_source_files_properties(
+    "${ONECAT_CORE_DIR}/runtime/exl3_cpu_avx2_kernels.cpp"
+    PROPERTIES COMPILE_OPTIONS
+      "-mavx2;-mf16c;-mfma"
   )
 endif()
 

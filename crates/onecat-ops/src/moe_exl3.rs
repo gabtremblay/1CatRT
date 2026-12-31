@@ -122,7 +122,37 @@ impl Drop for Exl3Doorbell {
     }
 }
 
-/// Safe RAII wrapper around a per-rank host AVX-512 / scalar EXL3 cold-expert worker pool.
+/// Host CPU kernel ISA mode for `Exl3CpuPool`.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[repr(i32)]
+pub enum Exl3CpuIsa {
+    Auto = 0,
+    Avx512Bf16 = 1,
+    Avx2Fma = 2,
+    Scalar = 3,
+}
+
+impl Exl3CpuIsa {
+    pub fn from_raw(raw: i32) -> Self {
+        match raw {
+            1 => Self::Avx512Bf16,
+            2 => Self::Avx2Fma,
+            3 => Self::Scalar,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Avx512Bf16 => "avx512_bf16",
+            Self::Avx2Fma => "avx2_fma",
+            Self::Scalar => "scalar",
+        }
+    }
+}
+
+/// Safe RAII wrapper around a per-rank host AVX-512 / AVX2 / scalar EXL3 cold-expert worker pool.
 pub struct Exl3CpuPool {
     raw: OnecatMoeExl3CpuPool,
 }
@@ -133,8 +163,18 @@ unsafe impl Send for Exl3CpuPool {}
 unsafe impl Sync for Exl3CpuPool {}
 
 impl Exl3CpuPool {
-    /// Create a per-rank CPU worker pool pinned to `cpu_ids` (if non-empty).
+    /// Create a per-rank CPU worker pool pinned to `cpu_ids` (if non-empty) using auto ISA dispatch.
     pub fn new(num_threads: usize, decode_threads: usize, cpu_ids: &[i32]) -> Result<Self> {
+        Self::new_with_isa(num_threads, decode_threads, cpu_ids, Exl3CpuIsa::Auto)
+    }
+
+    /// Create a per-rank CPU worker pool with an explicit ISA preference (`auto`, `avx512`, `avx2`, `scalar`).
+    pub fn new_with_isa(
+        num_threads: usize,
+        decode_threads: usize,
+        cpu_ids: &[i32],
+        isa: Exl3CpuIsa,
+    ) -> Result<Self> {
         let cfg = OnecatMoeExl3CpuPoolConfigDesc {
             num_threads: i32::try_from(num_threads).unwrap_or(1),
             decode_threads: i32::try_from(decode_threads).unwrap_or(0),
@@ -146,11 +186,19 @@ impl Exl3CpuPool {
             num_cpu_ids: i32::try_from(cpu_ids.len()).unwrap_or(0),
         };
         let mut raw: OnecatMoeExl3CpuPool = std::ptr::null_mut();
-        check(unsafe { ffi::onecat_moe_exl3_cpu_pool_create(&cfg, &mut raw) })?;
+        check(unsafe {
+            ffi::onecat_moe_exl3_cpu_pool_create_with_isa(&cfg, isa as i32, &mut raw)
+        })?;
         if raw.is_null() {
-            bail!("onecat_moe_exl3_cpu_pool_create returned null handle");
+            bail!("onecat_moe_exl3_cpu_pool_create_with_isa returned null handle");
         }
         Ok(Self { raw })
+    }
+
+    /// Returns the actual active ISA selected for this worker pool.
+    #[inline]
+    pub fn active_isa(&self) -> Exl3CpuIsa {
+        Exl3CpuIsa::from_raw(unsafe { ffi::onecat_moe_exl3_cpu_pool_isa(self.raw) })
     }
 
     /// Register a layer's contiguous cold slab memory for GPU-Doorbell background execution.

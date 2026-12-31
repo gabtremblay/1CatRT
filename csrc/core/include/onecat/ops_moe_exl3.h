@@ -235,9 +235,23 @@ typedef struct OnecatMoeExl3CpuPoolConfigDesc {
   int32_t num_cpu_ids;
 } OnecatMoeExl3CpuPoolConfigDesc;
 
+enum {
+  ONECAT_EXL3_CPU_ISA_AUTO = 0,
+  ONECAT_EXL3_CPU_ISA_AVX512_BF16 = 1,
+  ONECAT_EXL3_CPU_ISA_AVX2_FMA = 2,
+  ONECAT_EXL3_CPU_ISA_SCALAR = 3,
+};
+
 OnecatStatus onecat_moe_exl3_cpu_pool_create(
     const OnecatMoeExl3CpuPoolConfigDesc* cfg,
     OnecatMoeExl3CpuPool* out_pool);
+
+OnecatStatus onecat_moe_exl3_cpu_pool_create_with_isa(
+    const OnecatMoeExl3CpuPoolConfigDesc* cfg,
+    int32_t isa_mode,
+    OnecatMoeExl3CpuPool* out_pool);
+
+int32_t onecat_moe_exl3_cpu_pool_isa(OnecatMoeExl3CpuPool pool);
 
 void onecat_moe_exl3_cpu_pool_destroy(OnecatMoeExl3CpuPool pool);
 

@@ -48,8 +48,8 @@ impl DeepseekV41Rank {
         let h = self.hidden_size as usize;
         let ne = self.num_experts as usize;
         let n_routes_total = n * k;
-        let cpu_has_bf16 = ops_exl3::cpu_has_avx512_bf16();
-        let allow_cpu = cpu_has_bf16 && n <= bank.prefill_cpu_max_n;
+        let allow_cpu = bank.prefill_cpu_enabled() && n <= bank.prefill_cpu_max_n;
+        let eff_cpu_max_m = bank.effective_prefill_cpu_max_m();
         // For short prompts (`n <= 256`), `h_x_fp16` D2H was already enqueued ahead of
         // `run_exl3_router` in `exl3_moe.rs` (`ev_x_d2h` in flight on `h2d_stream`).
         // For larger chunks (`n > 256`), defer D2H until after bucketing so we gather and
@@ -148,7 +148,7 @@ impl DeepseekV41Rank {
             allow_cpu,
             early_x_d2h,
             cpu_cap,
-            bank.prefill_cpu_max_m,
+            eff_cpu_max_m,
             compact_u_cap,
             EXL3_PREFILL_SMALL_GEMV_MAX_M,
         );

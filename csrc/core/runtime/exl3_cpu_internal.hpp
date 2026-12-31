@@ -80,10 +80,12 @@ struct CpuKernelOps {
   void (*w13_epilogue_slice)(ColdMoeJob& job, int tid, int n_threads);
   void (*w2_slice)(ColdMoeJob& job, int tid, int n_threads);
   bool has_avx512_bf16;
+  int32_t isa_id;  // 1=avx512_bf16, 2=avx2_fma, 3=scalar
 };
 
 #if defined(__x86_64__) || defined(_M_X64)
 const CpuKernelOps* get_avx512_bf16_ops() noexcept;
+const CpuKernelOps* get_avx2_fma_ops() noexcept;
 #endif
 
 }  // namespace onecat::exl3_cpu

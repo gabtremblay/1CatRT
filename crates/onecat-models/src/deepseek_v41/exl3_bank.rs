@@ -8,7 +8,7 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe_exl3::{
-    self as ops_exl3, Exl3BankMutPtrs, Exl3BankPtrs, Exl3CpuLayerArgs, Exl3CpuPool, Exl3Doorbell,
+    Exl3BankMutPtrs, Exl3BankPtrs, Exl3CpuIsa, Exl3CpuLayerArgs, Exl3CpuPool, Exl3Doorbell,
     Exl3LayerGeometry,
 };
 use onecat_ops::{
@@ -38,11 +38,84 @@ fn env_usize(key: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-/// Computes Zen 4 core affinity `(num_threads, decode_threads, cpu_ids)` for `rank`.
-pub(super) fn resolve_zen4_cpu_pinning(
+fn parse_exl3_cpu_isa_env() -> Result<Exl3CpuIsa> {
+    match std::env::var("ONECAT_EXL3_CPU_ISA") {
+        Err(_) => Ok(Exl3CpuIsa::Auto),
+        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Exl3CpuIsa::Auto),
+            "avx512" | "avx512_bf16" | "avx-512" => Ok(Exl3CpuIsa::Avx512Bf16),
+            "avx2" | "avx2_fma" | "avx-2" => Ok(Exl3CpuIsa::Avx2Fma),
+            "scalar" => Ok(Exl3CpuIsa::Scalar),
+            other => {
+                bail!("invalid ONECAT_EXL3_CPU_ISA='{other}' (expected auto|avx512|avx2|scalar)")
+            }
+        },
+    }
+}
+
+/// Parses a Linux sysfs CPU list (e.g. `"0-5,24-29"` or `"0,24"`) into sorted CPU IDs.
+fn parse_cpu_list(s: &str) -> Vec<i32> {
+    let mut out = Vec::new();
+    for part in s.trim().split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = part.split_once('-') {
+            if let (Ok(lo), Ok(hi)) = (a.trim().parse::<i32>(), b.trim().parse::<i32>()) {
+                for c in lo..=hi {
+                    out.push(c);
+                }
+            }
+        } else if let Ok(c) = part.parse::<i32>() {
+            out.push(c);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Discovers physical (non-SMT-sibling) cores grouped by shared L3 cache (CCD on AMD EPYC/Ryzen).
+/// Returns `None` if sysfs topology is unavailable or empty.
+fn discover_ccd_physical_cores(n_cpus: usize) -> Option<Vec<Vec<i32>>> {
+    use std::collections::BTreeMap;
+
+    let mut ccd_groups: BTreeMap<Vec<i32>, Vec<i32>> = BTreeMap::new();
+    for c in 0..n_cpus {
+        let sib_path = format!("/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list");
+        let sib_txt = std::fs::read_to_string(&sib_path).ok()?;
+        let sibs = parse_cpu_list(&sib_txt);
+        // Keep only the primary logical CPU of each physical core to avoid SMT contention.
+        if sibs.first().copied() != Some(c as i32) {
+            continue;
+        }
+        let l3_path = format!("/sys/devices/system/cpu/cpu{c}/cache/index3/shared_cpu_list");
+        let l3_key = std::fs::read_to_string(&l3_path)
+            .ok()
+            .map(|t| parse_cpu_list(&t))
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec![0]);
+        ccd_groups.entry(l3_key).or_default().push(c as i32);
+    }
+
+    let mut groups: Vec<Vec<i32>> = ccd_groups.into_values().filter(|g| !g.is_empty()).collect();
+    groups.sort_by_key(|g| g[0]);
+    if groups.is_empty() {
+        None
+    } else {
+        Some(groups)
+    }
+}
+
+/// Computes core affinity `(num_threads, decode_threads, cpu_ids)` for `rank`,
+/// using CCD-grouped physical cores when available (e.g., 4× 6-core CCDs on EPYC 7413 Milan)
+/// while preserving the exact 8C/16T Zen 4 layout when `tp_size == 4 && n_cpus == 16`.
+pub(super) fn resolve_cpu_pinning_with_topology(
     rank: usize,
     tp_size: usize,
     n_cpus: usize,
+    ccds: Option<&[Vec<i32>]>,
 ) -> (usize, usize, Vec<i32>) {
     let env_th = std::env::var("ONECAT_EXL3_CPU_THREADS")
         .ok()
@@ -53,7 +126,7 @@ pub(super) fn resolve_zen4_cpu_pinning(
 
     let (n_th, default_dec_th, cpu_ids) = if let Some(th) = env_th {
         (th.max(1), th.max(1), Vec::new())
-    } else if tp_size == 4 && n_cpus >= 16 {
+    } else if tp_size == 4 && n_cpus == 16 {
         let r = rank % 4;
         let asym31 = std::env::var("ONECAT_EXL3_CPU_LAYOUT")
             .ok()
@@ -84,6 +157,35 @@ pub(super) fn resolve_zen4_cpu_pinning(
             };
             (4, if r < 2 { 4 } else { 2 }, ids)
         }
+    } else if tp_size > 1 && n_cpus >= tp_size * 8 {
+        // High-core-count host (e.g., 16C/32T, 24C/48T EPYC 7413, 32C/64T+):
+        // Pin each TP rank to dedicated physical cores inside a single L3/CCD whenever possible
+        // to eliminate cross-CCD spin-barrier traffic and SMT port contention.
+        const MAX_DEFAULT_CORES_PER_RANK: usize = 8;
+        let selected: Vec<i32> = if let Some(groups) = ccds
+            && groups.iter().map(|g| g.len()).sum::<usize>() >= tp_size * 4
+        {
+            if groups.len() >= tp_size {
+                let g = &groups[rank % groups.len()];
+                let take = g.len().min(MAX_DEFAULT_CORES_PER_RANK);
+                g[..take].to_vec()
+            } else {
+                let flat: Vec<i32> = groups.iter().flatten().copied().collect();
+                let per = (flat.len() / tp_size).clamp(1, MAX_DEFAULT_CORES_PER_RANK);
+                let start = (rank % tp_size) * per;
+                flat[start..(start + per).min(flat.len())].to_vec()
+            }
+        } else {
+            let phys_total = n_cpus / 2;
+            let per = (phys_total / tp_size).clamp(1, MAX_DEFAULT_CORES_PER_RANK);
+            let start = (rank % tp_size) * per;
+            (start..(start + per).min(phys_total))
+                .map(|c| c as i32)
+                .collect()
+        };
+        let n_rank = selected.len().max(1);
+        let ids = if pin_enabled { selected } else { Vec::new() };
+        (n_rank, n_rank, ids)
     } else if tp_size > 1 {
         let per = (n_cpus / tp_size).max(1);
         let ids = if pin_enabled {
@@ -106,6 +208,20 @@ pub(super) fn resolve_zen4_cpu_pinning(
 
     let decode_th = env_usize("ONECAT_EXL3_CPU_DECODE_THREADS", default_dec_th).clamp(1, n_th);
     (n_th, decode_th, cpu_ids)
+}
+
+/// Computes core affinity `(num_threads, decode_threads, cpu_ids)` for `rank`.
+pub(super) fn resolve_zen4_cpu_pinning(
+    rank: usize,
+    tp_size: usize,
+    n_cpus: usize,
+) -> (usize, usize, Vec<i32>) {
+    let ccds = if tp_size > 1 && n_cpus >= tp_size * 8 {
+        discover_ccd_physical_cores(n_cpus)
+    } else {
+        None
+    };
+    resolve_cpu_pinning_with_topology(rank, tp_size, n_cpus, ccds.as_deref())
 }
 
 pub(super) enum Exl3HostSlabs {
@@ -330,6 +446,8 @@ pub(super) struct Exl3TieredBank {
     pub(super) prefill_cpu_frac: f32,
     pub(super) prefill_cpu_max_n: usize,
     pub(super) prefill_cpu_max_m: usize,
+    pub(super) avx2_prefill_max_m: usize,
+    pub(super) active_cpu_isa: Exl3CpuIsa,
     pub(super) prefill_compact_max_u: usize,
     pub(super) tp_width_class: i8,
     pub(super) dl_wide_gpu_pct: usize,
@@ -374,6 +492,24 @@ pub(super) struct Exl3TieredBank {
 }
 
 impl Exl3TieredBank {
+    #[inline]
+    pub(super) fn prefill_cpu_enabled(&self) -> bool {
+        match self.active_cpu_isa {
+            Exl3CpuIsa::Avx512Bf16 => true,
+            Exl3CpuIsa::Avx2Fma => self.avx2_prefill_max_m > 0,
+            Exl3CpuIsa::Auto | Exl3CpuIsa::Scalar => false,
+        }
+    }
+
+    #[inline]
+    pub(super) fn effective_prefill_cpu_max_m(&self) -> usize {
+        match self.active_cpu_isa {
+            Exl3CpuIsa::Avx512Bf16 => self.prefill_cpu_max_m,
+            Exl3CpuIsa::Avx2Fma => self.prefill_cpu_max_m.min(self.avx2_prefill_max_m),
+            Exl3CpuIsa::Auto | Exl3CpuIsa::Scalar => 0,
+        }
+    }
+
     #[inline]
     pub(super) fn slot_map_ptr(&self, local_layer: usize) -> DevicePtr {
         DevicePtr::from_buf_offset(&self.d_slot_maps, local_layer * self.slot_map_stride_bytes)
@@ -485,7 +621,10 @@ impl Exl3TieredBank {
             .map(usize::from)
             .unwrap_or(8);
         let (n_th, decode_th, cpu_ids) = resolve_zen4_cpu_pinning(rank, tp_size, n_cpus);
-        let cpu_pool = Exl3CpuPool::new(n_th, decode_th, &cpu_ids)?;
+        let requested_isa = parse_exl3_cpu_isa_env()?;
+        let cpu_pool = Exl3CpuPool::new_with_isa(n_th, decode_th, &cpu_ids, requested_isa)?;
+        let active_cpu_isa = cpu_pool.active_isa();
+        let avx2_prefill_max_m = env_usize("ONECAT_EXL3_AVX2_PREFILL_MAX_M", 3);
         let doorbell = Exl3Doorbell::new(sess)?;
         cpu_pool.attach_doorbell(Some(&doorbell), EXL3_DOORBELL_SPIN_US)?;
 
@@ -679,7 +818,9 @@ impl Exl3TieredBank {
             hot_hit_pct = format_args!("{:.1}%", plan.hot_hit_ratio * 100.0),
             cpu_threads = n_th,
             decode_threads = decode_th,
-            avx512_bf16 = ops_exl3::cpu_has_avx512_bf16(),
+            cpu_isa = active_cpu_isa.as_str(),
+            avx512_bf16 = active_cpu_isa == Exl3CpuIsa::Avx512Bf16,
+            avx2_prefill_max_m,
             "loaded EXL3 tiered VRAM+RAM expert bank"
         );
 
@@ -726,6 +867,8 @@ impl Exl3TieredBank {
             prefill_cpu_frac: 0.54,
             prefill_cpu_max_n: env_usize("ONECAT_EXL3_PREFILL_CPU_MAX_N", 16384),
             prefill_cpu_max_m: env_usize("ONECAT_EXL3_PREFILL_CPU_MAX_M", 64),
+            avx2_prefill_max_m,
+            active_cpu_isa,
             prefill_compact_max_u: env_usize("ONECAT_EXL3_PREFILL_COMPACT_MAX_U", 4096),
             tp_width_class,
             dl_wide_gpu_pct: env_usize("ONECAT_EXL3_DL_WIDE_GPU_PCT", 60).clamp(20, 90),
@@ -787,7 +930,7 @@ mod tests {
     fn zen4_tp4_pinning_assigns_disjoint_cores_and_physical_decode_threads() {
         let mut all = Vec::new();
         for r in 0..4 {
-            let (nth, dth, ids) = resolve_zen4_cpu_pinning(r, 4, 16);
+            let (nth, dth, ids) = resolve_cpu_pinning_with_topology(r, 4, 16, None);
             assert_eq!(nth, 4);
             assert_eq!(dth, if r < 2 { 4 } else { 2 });
             assert_eq!(ids.len(), 4);
@@ -795,5 +938,59 @@ mod tests {
         }
         all.sort_unstable();
         assert_eq!(all, (0..16).collect::<Vec<i32>>());
+    }
+
+    #[test]
+    fn milan_7413_tp4_pinning_assigns_one_6core_ccd_per_rank() {
+        let ccds = vec![
+            vec![0, 1, 2, 3, 4, 5],
+            vec![6, 7, 8, 9, 10, 11],
+            vec![12, 13, 14, 15, 16, 17],
+            vec![18, 19, 20, 21, 22, 23],
+        ];
+        let mut all = Vec::new();
+        for r in 0..4 {
+            let (nth, dth, ids) = resolve_cpu_pinning_with_topology(r, 4, 48, Some(&ccds));
+            assert_eq!(nth, 6);
+            assert_eq!(dth, 6);
+            assert_eq!(ids, ccds[r]);
+            all.extend(ids);
+        }
+        all.sort_unstable();
+        assert_eq!(all, (0..24).collect::<Vec<i32>>());
+    }
+
+    #[test]
+    fn high_core_tp4_fallback_without_sysfs_uses_physical_cores() {
+        let mut all = Vec::new();
+        for r in 0..4 {
+            let (nth, dth, ids) = resolve_cpu_pinning_with_topology(r, 4, 48, None);
+            assert_eq!(nth, 6);
+            assert_eq!(dth, 6);
+            assert_eq!(ids.len(), 6);
+            all.extend(ids);
+        }
+        all.sort_unstable();
+        assert_eq!(all, (0..24).collect::<Vec<i32>>());
+    }
+
+    #[test]
+    fn two_ccd_16core_tp4_splits_ccds_cleanly() {
+        let ccds = vec![
+            vec![0, 1, 2, 3, 4, 5, 6, 7],
+            vec![8, 9, 10, 11, 12, 13, 14, 15],
+        ];
+        let expected = [
+            vec![0, 1, 2, 3],
+            vec![4, 5, 6, 7],
+            vec![8, 9, 10, 11],
+            vec![12, 13, 14, 15],
+        ];
+        for r in 0..4 {
+            let (nth, dth, ids) = resolve_cpu_pinning_with_topology(r, 4, 32, Some(&ccds));
+            assert_eq!(nth, 4);
+            assert_eq!(dth, 4);
+            assert_eq!(ids, expected[r]);
+        }
     }
 }
