@@ -47,7 +47,7 @@ docker run -d --name onecat-dsv41 \
 | `ONECAT_MFLASHKV_LIB` | Auto-found on `LD_LIBRARY_PATH` or `/usr/local/lib` | Path to `libmflashkv_bridge.so` (built from `MFlashKV-PLE-sm70-plus`). |
 | `ONECAT_COLD_KV_MFLASHKV` | `0` (opt-in) | Set `1` for GPU-Direct Partition C Cold KV on `/dev/mflashkv_target` (keep `--l3-nvme-gb 0 --hicache-gb 0`). |
 | `ONECAT_ENGRAM_DIR`<br>`ONECAT_ENGRAM_HASH_PATH` | Auto-found if in model dir | Engram manifest dir & hash table (created once via `onecat engram`; see [setup guide](docs/mflashkv-raw-nvme.md)). |
-| `ONECAT_EXL3_FREQ_JSON` | Optional (not auto-computed) | Offline expert-frequency JSON for initial VRAM placement; if omitted, uses uniform split + live Strata swapping. |
+| `ONECAT_EXL3_FREQ_JSON` | Optional (omit if unavailable) | Calibration JSON from EXL3 quantization (per-layer expert hit counts) for initial VRAM placement; if omitted, uses a uniform split and adapts hot experts live via Strata. |
 | `ONECAT_EXL3_CPU_ISA` | `auto` (auto-detected) | Cold-expert CPU kernel: `auto`, `avx512`, `avx2`, or `scalar`. |
 | `ONECAT_EXL3_AVX2_PREFILL_MAX_M` | `3` (auto on AVX2; `0` off) | Max tokens/expert offloaded to AVX2 during prefill to skip PCIe copies on tiny cold experts. |
 
