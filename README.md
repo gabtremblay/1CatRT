@@ -1,4 +1,4 @@
-## Addendum: `tp4-pcie` Fork Launch Command
+## Addendum: `tp4-pcie-exl3` Fork Launch Command
 
 **vs. upstream 1CatRT:** Enables running **DeepSeek-V4.1 (763B EXL3)** on a **single 4 × V100 32 GB PCIe node with 96 GB host RAM** (instead of a 12–16 GPU SXM2 rack) via tiered VRAM/CPU/NVMe offloading and PCIe collectives.
 
