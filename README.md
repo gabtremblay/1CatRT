@@ -2,11 +2,11 @@
 
 **vs. upstream 1CatRT:** Enables running **DeepSeek-V4.1 (763B EXL3)** on a **single 4 × V100 32 GB PCIe node with 96 GB host RAM** (instead of a 12–16 GPU SXM2 rack) via tiered VRAM/CPU/NVMe offloading and PCIe collectives.
 
-**Reference numbers (BetterBench, 4 × V100 32 GB PCIe on degraded x8 links + 2-ch DDR5, 2.54 bpw):** 51.9 tok/s median decode (45–63 tok/s by category), 715–1,567 tok/s cold prefill (2K–64K), 763 ms median TTFT.
+**Reference numbers (BetterBench, 4 × V100 32 GB PCIe on degraded x8 links + 2-ch DDR5, 2.54 bpw):** 51.9 tok/s median decode (45–63 tok/s by category), 715–1,567 tok/s cold prefill (2K–64K), 763 ms median TTFT. With UVA GPU/CPU cold-expert sharing (`ONECAT_EXL3_DOORBELL_GPU_SHARE=learn`, default), local A/B runs on the same rig measured +15–25% faster cold-domain `C=1` decode, reaching **55.5 tok/s** single-stream decode and **69.0 / 88.7 / 129.4 tok/s** aggregate at `C=2 / 4 / 8`.
 
 **Branch features:**
 - **EXL3 hybrid packer & SM70 kernels** — pure-Rust packer + fused EXL3 decode/prefill kernels for 2.5–3.0 bpw MoE on Volta.
-- **Strata tiered MoE & GPU doorbell** — frequency-guided hot/cold VRAM tiering, async swapping, and split-graph Engram overlap.
+- **Strata tiered MoE, GPU doorbell & UVA cold-share** — frequency-guided hot/cold VRAM tiering, async swapping, split-graph Engram overlap, most-rows-first prefill cold staging, and CUDA-Graph-capturable H128-block GPU/CPU cold-expert sharing (`learn` auto-balancer over UVA zero-copy reads).
 - **AVX-512 & AVX2+FMA+F16C CPU pool** — vectorized cold-expert offload (`K2=5/6` specialized), runtime ISA selector, tiny-`m` prefill offload, and CCD-aware core pinning.
 - **Raw-NVMe MFlashKV** — requires [MFlashKV-PLE-sm70-plus](https://github.com/inscora-oss/MFlashKV-PLE-sm70-plus) (see [setup guide](docs/mflashkv-raw-nvme.md)); pluggable GPU-Direct bridge for raw-NVMe Engram tables and Partition C Cold KV with L2 state offload.
 - **Vision from host RAM + CPU** — DeepSeek-V4.1 ViT+Aligner weights stay in shared host RAM (with on-demand streaming), keeping VRAM free for MoE and KV.
@@ -48,8 +48,11 @@ docker run -d --name onecat-dsv41 \
 | `ONECAT_COLD_KV_MFLASHKV` | `0` (opt-in) | Set `1` for GPU-Direct Partition C Cold KV on `/dev/mflashkv_target` (keep `--l3-nvme-gb 0 --hicache-gb 0`). |
 | `ONECAT_ENGRAM_DIR`<br>`ONECAT_ENGRAM_HASH_PATH` | Auto-found if in model dir | Engram manifest dir & hash table (created once via `onecat engram`; see [setup guide](docs/mflashkv-raw-nvme.md)). |
 | `ONECAT_EXL3_FREQ_JSON` | Optional (omit if unavailable) | Calibration JSON from EXL3 quantization (per-layer expert hit counts) for initial VRAM placement; if omitted, uses a uniform split and adapts hot experts live via Strata. |
+| `ONECAT_EXL3_DOORBELL_GPU_SHARE` | `learn` (auto-balanced) | GPU/CPU H128 cold-expert split in doorbell decode: `learn` (auto-tunes per load), `off`, or fixed `0..=100`%. |
+| `ONECAT_EXL3_DOORBELL_MAX_TOKENS` | `3` | Max decode/verify tokens routed to zero-sync GPU doorbell (above this uses Dual-Lane DMA + `LRU=9`). |
 | `ONECAT_EXL3_CPU_ISA` | `auto` (auto-detected) | Cold-expert CPU kernel: `auto`, `avx512`, `avx2`, or `scalar`. |
 | `ONECAT_EXL3_AVX2_PREFILL_MAX_M` | `3` (auto on AVX2; `0` off) | Max tokens/expert offloaded to AVX2 during prefill to skip PCIe copies on tiny cold experts. |
+| `ONECAT_EXL3_STRATA_MAX_SWAPS`<br>`ONECAT_EXL3_SPEC_COST_SLOPES` | `4` / `0.34..0.50` | Optional caps for max Strata VRAM swaps/step (`1..=4`) and 5-tuple DSpark verify cost slopes. |
 
 ---
 
