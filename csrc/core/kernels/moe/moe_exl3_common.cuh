@@ -27,9 +27,34 @@ static constexpr int kDbHidden = 5120;
 static constexpr int kDbMaxLayers = 40;
 static constexpr int kDbSeenRing = 8;
 static constexpr int kDbMaxSlots = 512;
+static constexpr int kDbShareKinds = 12;
+
+static inline
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+int exl3_share_kind_of(int u_cold, int n_routes) noexcept {
+  const int b = (u_cold <= 1) ? 0 : (u_cold < 5 ? u_cold - 1 : (u_cold < 7 ? 4 : 5));
+  return b + ((n_routes > u_cold) ? 6 : 0);
+}
+
+// Per-layer UVA device descriptor for GPU-side cold-expert sharing over PCIe.
+// Populated once at startup when cold_packed is pinned & cudaHostRegisterMapped.
+struct Exl3DoorbellColdLayer {
+  const uint8_t* cold_base_dev = nullptr;
+  int64_t slab_bytes = 0;
+  int64_t off0 = 0;
+  int64_t off1 = 0;
+  int64_t off2 = 0;
+  int64_t off3 = 0;
+  int64_t off4 = 0;
+  int64_t off5 = 0;
+  int32_t num_cold = 0;
+  int32_t num_h128_blks = 0;
+};
 
 // Per-rank pinned & device-mapped mailbox shared between 1 GPU and its CPU workers.
-// Allocated via cudaHostAlloc(..., cudaHostAllocMapped). Total size ~860 KiB/rank.
+// Allocated via cudaHostAlloc(..., cudaHostAllocMapped). Total size ~864 KiB/rank.
 struct alignas(64) Exl3RankMailbox {
   volatile uint32_t req_turn;
   uint32_t _pad0[15];
@@ -49,6 +74,15 @@ struct alignas(64) Exl3RankMailbox {
   int32_t cold_tok[kDbMaxRoutes];
   int32_t cold_cidx[kDbMaxRoutes];
   float cold_w[kDbMaxRoutes];
+  int8_t cold_blk_start[kDbMaxRoutes];
+
+  alignas(64) volatile int32_t share_mode;      // 0=off, 1=learn, 2=fixed
+  volatile int32_t share_fixed_pct;             // 0..100 when share_mode==2
+  volatile uint8_t share_q16[kDbShareKinds];    // 0..15 (q/16 of total cold H128 blocks)
+  volatile uint32_t last_share_turn;
+  volatile int32_t last_share_kind;
+  volatile uint32_t last_gpu_waited;
+  uint32_t _pad_share[8];
 
   alignas(64) uint16_t x_fp16[kDbMaxTok][kDbHidden];
   alignas(64) float y_fp32[kDbMaxTok][kDbHidden];
@@ -60,7 +94,7 @@ struct alignas(64) Exl3RankMailbox {
   uint32_t _pad3[15];
 };
 
-// Pure GPU-resident per-rank scratch desk (~12 KiB in HBM).
+// Pure GPU-resident per-rank scratch desk (~18 KiB in HBM).
 struct alignas(64) Exl3DoorbellDesk {
   uint32_t turn;
   uint32_t asked;
@@ -69,7 +103,11 @@ struct alignas(64) Exl3DoorbellDesk {
   uint32_t cold_tok_mask;
   int32_t n_hot;
   int32_t n_tiles;
-  int32_t _pad;
+  int32_t n_cold_gpu;
+  int32_t n_cold_gpu_tiles;
+  int32_t share_kind;
+  int32_t _pad0;
+  int32_t _pad1;
 
   int64_t hot_tok[kDbMaxRoutes];
   float hot_w[kDbMaxRoutes];
@@ -77,6 +115,15 @@ struct alignas(64) Exl3DoorbellDesk {
   int32_t tile_slot[kDbMaxRoutes];
   int32_t tile_m[kDbMaxRoutes];
   int32_t tile_routes[kDbMaxRoutes * 4];
+
+  int64_t cold_gpu_tok[kDbMaxRoutes];
+  float cold_gpu_w[kDbMaxRoutes];
+  int32_t cold_gpu_cidx[kDbMaxRoutes];
+  int32_t cold_gpu_blks[kDbMaxRoutes];
+  int32_t cold_tile_cidx[kDbMaxRoutes];
+  int32_t cold_tile_m[kDbMaxRoutes];
+  int32_t cold_tile_blks[kDbMaxRoutes];
+  int32_t cold_tile_routes[kDbMaxRoutes * 4];
 };
 
 }  // namespace onecat::exl3
@@ -86,6 +133,9 @@ struct OnecatMoeExl3DoorbellImpl {
   onecat::exl3::Exl3RankMailbox* mbx_host = nullptr;
   onecat::exl3::Exl3RankMailbox* mbx_dev = nullptr;
   onecat::exl3::Exl3DoorbellDesk* desk_dev = nullptr;
+  onecat::exl3::Exl3DoorbellColdLayer* cold_layers_dev = nullptr;
+  onecat::exl3::Exl3DoorbellColdLayer cold_layers_host[onecat::exl3::kDbMaxLayers]{};
+  bool has_any_cold_layer = false;
 };
 
 #ifdef __CUDACC__

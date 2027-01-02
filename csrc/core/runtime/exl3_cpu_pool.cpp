@@ -330,16 +330,22 @@ static void run_w13_slice_scalar_k2(ColdMoeJob& job, int tid, int n_threads) {
   const int nb_w13 = job.inter_local / 16;
   const int64_t w1_words = static_cast<int64_t>(kb_w13) * nb_w13 * (4 * K2);
   const int n_groups = static_cast<int>(job.groups.size());
-  const int total_tasks = n_groups * 2 * nb_w13;
+  const int total_tasks = job.total_w13_tasks;
+  if (total_tasks <= 0) return;
   const int t0 = (total_tasks * tid) / n_threads;
   const int t1 = (total_tasks * (tid + 1)) / n_threads;
 
+  int g_idx = 0;
   for (int task = t0; task < t1; ++task) {
-    const int bn = task % nb_w13;
-    const int rem = task / nb_w13;
-    const int proj = rem & 1;
-    const int g_idx = rem >> 1;
+    while (g_idx + 1 < n_groups &&
+           task >= job.groups[static_cast<size_t>(g_idx + 1)].w13_task_off) {
+      ++g_idx;
+    }
     const ExpertGroup& g = job.groups[static_cast<size_t>(g_idx)];
+    const int active_nb = (g.blk_end - g.blk_start) * 8;
+    const int local_task = task - g.w13_task_off;
+    const int proj = local_task / active_nb;
+    const int bn = g.blk_start * 8 + (local_task % active_nb);
     const uint8_t* slab = job.cold_packed + static_cast<int64_t>(g.cold_idx) * job.slab_bytes;
     const uint32_t* tr = reinterpret_cast<const uint32_t*>(slab + job.off0) + (proj ? w1_words : 0);
     const int x_proj = (job.num_suh_projs == 1) ? 0 : proj;
@@ -373,6 +379,9 @@ static void run_w13_epilogue_slice_scalar(ColdMoeJob& job, int tid, int n_thread
 
   for (int g_idx = 0; g_idx < n_groups; ++g_idx) {
     const ExpertGroup& g = job.groups[static_cast<size_t>(g_idx)];
+    const int col0 = g.blk_start * 128;
+    const int active_inter = (g.blk_end - g.blk_start) * 128;
+    if (active_inter <= 0) continue;
     const uint8_t* slab = job.cold_packed + static_cast<int64_t>(g.cold_idx) * job.slab_bytes;
     const uint16_t* w13_svh = reinterpret_cast<const uint16_t*>(slab + job.off3);
     const uint16_t* w2_suh = reinterpret_cast<const uint16_t*>(slab + job.off4);
@@ -381,13 +390,14 @@ static void run_w13_epilogue_slice_scalar(ColdMoeJob& job, int tid, int n_thread
       if ((flat_idx % n_threads) != tid) continue;
       float* g_vec = job.gu_buf.data() + g.gu_off + static_cast<int64_t>(t) * inter;
       float* u_vec = job.gu_buf.data() + g.gu_off + static_cast<int64_t>(g.m + t) * inter;
-      for (int blk = 0; blk < inter; blk += 128) {
+      for (int blk = col0; blk < col0 + active_inter; blk += 128) {
         fwht128_scalar_inplace(g_vec + blk);
         fwht128_scalar_inplace(u_vec + blk);
       }
       const float rw = job.rws[static_cast<size_t>(g.tok_off + t)];
-      float* ip = job.inter_pack_buf.data() + g.inter_off + static_cast<int64_t>(t) * inter;
-      for (int i = 0; i < inter; ++i) {
+      float* ip = job.inter_pack_buf.data() + g.inter_off + static_cast<int64_t>(t) * active_inter;
+      for (int j = 0; j < active_inter; ++j) {
+        const int i = col0 + j;
         float gf = g_vec[i] * fp16_bits_to_f32(w13_svh[i]);
         float uf = u_vec[i] * fp16_bits_to_f32(w13_svh[inter + i]);
         if (lim > 0.0f) {
@@ -396,13 +406,13 @@ static void run_w13_epilogue_slice_scalar(ColdMoeJob& job, int tid, int n_thread
           if (uf < -lim) uf = -lim;
         }
         const float silu_g = gf / (1.0f + std::exp(-gf));
-        ip[i] = silu_g * uf * rw * fp16_bits_to_f32(w2_suh[i]);
+        ip[j] = silu_g * uf * rw * fp16_bits_to_f32(w2_suh[i]);
       }
-      for (int blk = 0; blk < inter; blk += 128) {
+      for (int blk = 0; blk < active_inter; blk += 128) {
         fwht128_scalar_inplace(ip + blk);
       }
       float s = 0.0f;
-      for (int i = 0; i < inter; ++i) s += ip[i];
+      for (int j = 0; j < active_inter; ++j) s += ip[j];
       job.inter_sum_buf[static_cast<size_t>(g.tok_off + t)] = s;
     }
   }
@@ -410,7 +420,6 @@ static void run_w13_epilogue_slice_scalar(ColdMoeJob& job, int tid, int n_thread
 
 template <int K2>
 static void run_w2_slice_scalar_k2(ColdMoeJob& job, int tid, int n_threads) {
-  const int kb_w2 = job.inter_local / 16;
   const int nb_w2 = job.hidden_size / 16;
   const int n_blk128 = job.hidden_size / 128;
   const int b0 = (n_blk128 * tid) / n_threads;
@@ -436,8 +445,12 @@ static void run_w2_slice_scalar_k2(ColdMoeJob& job, int tid, int n_threads) {
   const int n_groups = static_cast<int>(job.groups.size());
   for (int g_idx = 0; g_idx < n_groups; ++g_idx) {
     const ExpertGroup& g = job.groups[static_cast<size_t>(g_idx)];
+    const int active_kb = (g.blk_end - g.blk_start) * 8;
+    if (active_kb <= 0) continue;
     const uint8_t* slab = job.cold_packed + static_cast<int64_t>(g.cold_idx) * job.slab_bytes;
-    const uint32_t* w2_tr = reinterpret_cast<const uint32_t*>(slab + job.off1);
+    const uint32_t* w2_tr =
+        reinterpret_cast<const uint32_t*>(slab + job.off1) +
+        static_cast<int64_t>(g.blk_start * 8) * nb_w2 * (4 * K2);
     const uint16_t* w2_svh = reinterpret_cast<const uint16_t*>(slab + job.off5);
     const float* ip = job.inter_pack_buf.data() + g.inter_off;
     const float* isum = job.inter_sum_buf.data() + g.tok_off;
@@ -446,7 +459,7 @@ static void run_w2_slice_scalar_k2(ColdMoeJob& job, int tid, int n_threads) {
       const int bn_base = blk * 8;
       for (int sub = 0; sub < 8; ++sub) {
         gemv_ntile_scalar<K2>(
-            w2_tr, kb_w2, nb_w2, bn_base + sub, ip, isum, g.m,
+            w2_tr, active_kb, nb_w2, bn_base + sub, ip, isum, g.m,
             y_blk.data(), 128, sub * 16);
       }
       const uint16_t* svh_blk = w2_svh + blk * 128;
@@ -596,6 +609,7 @@ struct OnecatMoeExl3CpuPoolImpl {
     db_c_to_grp_.assign(384, -1);
     db_grp_counts_.reserve(kMaxR);
     db_grp_cidx_.reserve(kMaxR);
+    db_grp_blk_start_.reserve(kMaxR);
     db_grp_cursor_.reserve(kMaxR);
     job_.groups.reserve(kMaxR);
     job_.toks.reserve(kMaxR);
@@ -663,6 +677,8 @@ struct OnecatMoeExl3CpuPoolImpl {
     spin_us_.store(std::max<int64_t>(0, spin_us), std::memory_order_relaxed);
     db_mbx_.store(mbx, std::memory_order_relaxed);
     db_last_turn_ = __atomic_load_n(&mbx->req_turn, __ATOMIC_ACQUIRE);
+    db_last_share_turn_ = __atomic_load_n(&mbx->last_share_turn, __ATOMIC_ACQUIRE);
+    db_share_score_.fill(0);
     db_armed_.store(0u, std::memory_order_relaxed);
     db_enabled_.store(1u, std::memory_order_release);
     cv_dec_.notify_all();
@@ -728,9 +744,11 @@ struct OnecatMoeExl3CpuPoolImpl {
     }
 
     const int n_grp = static_cast<int>(grp_cidx.size());
+    const int total_blks = d.inter_size / 128;
     job_.groups.resize(static_cast<size_t>(n_grp));
     std::vector<int32_t> grp_cursor(static_cast<size_t>(n_grp), 0);
     int32_t tok_cursor = 0;
+    int32_t w13_task_cursor = 0;
     int64_t xrot_cursor = 0;
     int64_t gu_cursor = 0;
     int64_t inter_cursor = 0;
@@ -742,15 +760,20 @@ struct OnecatMoeExl3CpuPoolImpl {
       g.cold_idx = grp_cidx[static_cast<size_t>(gid)];
       g.m = cnt;
       g.tok_off = tok_cursor;
+      g.blk_start = 0;
+      g.blk_end = total_blks;
+      g.w13_task_off = w13_task_cursor;
       g.xrot_off = xrot_cursor;
       g.gu_off = gu_cursor;
       g.inter_off = inter_cursor;
       grp_cursor[static_cast<size_t>(gid)] = tok_cursor;
       tok_cursor += cnt;
+      w13_task_cursor += 2 * total_blks * 8;
       xrot_cursor += static_cast<int64_t>(cnt) * d.num_suh_projs * d.hidden_size;
       gu_cursor += static_cast<int64_t>(cnt) * 2 * d.inter_size;
       inter_cursor += static_cast<int64_t>(cnt) * d.inter_size;
     }
+    job_.total_w13_tasks = w13_task_cursor;
 
     for (int i = 0; i < R; ++i) {
       const int32_t c = d.route_cold_idx[i];
@@ -855,7 +878,42 @@ struct OnecatMoeExl3CpuPoolImpl {
     }
   }
 
+  void update_share_learner(onecat::exl3::Exl3RankMailbox* mbx) noexcept {
+    if (__atomic_load_n(&mbx->share_mode, __ATOMIC_RELAXED) != 1) return;
+    const uint32_t sturn = __atomic_load_n(&mbx->last_share_turn, __ATOMIC_ACQUIRE);
+    if (sturn == db_last_share_turn_) return;
+    db_last_share_turn_ = sturn;
+    const int kind = mbx->last_share_kind;
+    if (kind < 0 || kind >= onecat::exl3::kDbShareKinds) return;
+    const uint32_t waited = mbx->last_gpu_waited;
+    int8_t& score = db_share_score_[static_cast<size_t>(kind)];
+    const uint8_t cur = __atomic_load_n(&mbx->share_q16[kind], __ATOMIC_RELAXED);
+    if (waited == 0u) {
+      if (score > 0) score = 0;
+      if (--score <= -4) {
+        score = 0;
+        if (cur > 0u) {
+          __atomic_store_n(&mbx->share_q16[kind], static_cast<uint8_t>(cur - 1u),
+                           __ATOMIC_RELEASE);
+        }
+      }
+    } else if (waited > 40000u) {
+      if (score < 0) score = 0;
+      if (++score >= 4) {
+        score = 0;
+        if (cur < 15u) {
+          __atomic_store_n(&mbx->share_q16[kind], static_cast<uint8_t>(cur + 1u),
+                           __ATOMIC_RELEASE);
+        }
+      }
+    } else {
+      if (score > 0) --score;
+      else if (score < 0) ++score;
+    }
+  }
+
   int prepare_doorbell_job_worker0(onecat::exl3::Exl3RankMailbox* mbx, uint32_t rturn) {
+    update_share_learner(mbx);
     const int lid = mbx->layer_id;
     const int n_tok = mbx->n_tok;
     const int R = mbx->n_cold_routes;
@@ -864,6 +922,7 @@ struct OnecatMoeExl3CpuPoolImpl {
     if (lid < 0 || lid >= onecat::exl3::kDbMaxLayers ||
         !db_layers_[static_cast<size_t>(lid)].valid) {
       job_.groups.clear();
+      job_.total_w13_tasks = 0;
       job_.M = std::max(0, std::min(n_tok, onecat::exl3::kDbMaxTok));
       job_.hidden_size = onecat::exl3::kDbHidden;
       job_.out_fp32 = &mbx->y_fp32[0][0];
@@ -894,8 +953,10 @@ struct OnecatMoeExl3CpuPoolImpl {
     job_.swiglu_limit = d.swiglu_limit;
     job_.tok_mask = cmask;
 
+    const int total_blks = d.inter_local / 128;
     db_grp_cidx_.clear();
     db_grp_counts_.clear();
+    db_grp_blk_start_.clear();
     for (int i = 0; i < R; ++i) {
       const int32_t c = mbx->cold_cidx[i];
       if (c < 0 || c >= static_cast<int32_t>(db_c_to_grp_.size())) continue;
@@ -905,6 +966,8 @@ struct OnecatMoeExl3CpuPoolImpl {
         db_c_to_grp_[static_cast<size_t>(c)] = gid;
         db_grp_cidx_.push_back(c);
         db_grp_counts_.push_back(1);
+        const int32_t bs = std::max(0, std::min(total_blks, static_cast<int32_t>(mbx->cold_blk_start[i])));
+        db_grp_blk_start_.push_back(bs);
       } else {
         ++db_grp_counts_[static_cast<size_t>(gid)];
       }
@@ -914,6 +977,7 @@ struct OnecatMoeExl3CpuPoolImpl {
     job_.groups.resize(static_cast<size_t>(n_grp));
     db_grp_cursor_.resize(static_cast<size_t>(n_grp));
     int32_t tok_cursor = 0;
+    int32_t w13_task_cursor = 0;
     int64_t xrot_cursor = 0;
     int64_t gu_cursor = 0;
     int64_t inter_cursor = 0;
@@ -921,19 +985,26 @@ struct OnecatMoeExl3CpuPoolImpl {
     for (int gid = 0; gid < n_grp; ++gid) {
       const int32_t cnt = db_grp_counts_[static_cast<size_t>(gid)];
       if (cnt > max_m) max_m = cnt;
+      const int32_t bs = db_grp_blk_start_[static_cast<size_t>(gid)];
+      const int32_t active_blks = total_blks - bs;
       auto& g = job_.groups[static_cast<size_t>(gid)];
       g.cold_idx = db_grp_cidx_[static_cast<size_t>(gid)];
       g.m = cnt;
       g.tok_off = tok_cursor;
+      g.blk_start = bs;
+      g.blk_end = total_blks;
+      g.w13_task_off = w13_task_cursor;
       g.xrot_off = xrot_cursor;
       g.gu_off = gu_cursor;
       g.inter_off = inter_cursor;
       db_grp_cursor_[static_cast<size_t>(gid)] = tok_cursor;
       tok_cursor += cnt;
+      w13_task_cursor += 2 * active_blks * 8;
       xrot_cursor += static_cast<int64_t>(cnt) * d.num_suh_projs * d.hidden_size;
       gu_cursor += static_cast<int64_t>(cnt) * 2 * d.inter_local;
-      inter_cursor += static_cast<int64_t>(cnt) * d.inter_local;
+      inter_cursor += static_cast<int64_t>(cnt) * active_blks * 128;
     }
+    job_.total_w13_tasks = w13_task_cursor;
 
     job_.toks.resize(static_cast<size_t>(tok_cursor));
     job_.rws.resize(static_cast<size_t>(tok_cursor));
@@ -1170,10 +1241,13 @@ struct OnecatMoeExl3CpuPoolImpl {
   std::atomic<bool> db_in_flight_{false};
   uint32_t db_last_turn_ = 0;
   uint32_t db_job_turn_ = 0;
+  uint32_t db_last_share_turn_ = 0;
+  std::array<int8_t, onecat::exl3::kDbShareKinds> db_share_score_{};
   std::array<onecat::exl3_cpu::DoorbellLayerDesc, onecat::exl3::kDbMaxLayers> db_layers_{};
   std::vector<int32_t> db_c_to_grp_;
   std::vector<int32_t> db_grp_counts_;
   std::vector<int32_t> db_grp_cidx_;
+  std::vector<int32_t> db_grp_blk_start_;
   std::vector<int32_t> db_grp_cursor_;
 
   onecat::exl3_cpu::ColdMoeJob job_;

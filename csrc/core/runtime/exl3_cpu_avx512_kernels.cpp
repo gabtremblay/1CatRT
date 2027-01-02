@@ -789,17 +789,24 @@ static void run_w13_slice_k2(ColdMoeJob& job, int tid, int n_threads) {
   const int nb_w13 = job.inter_local / 16;
   const int64_t w1_words = static_cast<int64_t>(kb_w13) * nb_w13 * (4 * K2);
   const int n_groups = static_cast<int>(job.groups.size());
-  const int total_tasks = n_groups * 2 * nb_w13;
+  const int total_tasks = job.total_w13_tasks;
+  if (total_tasks <= 0 || n_groups <= 0) return;
   const int t0 = (total_tasks * tid) / n_threads;
   const int t1 = (total_tasks * (tid + 1)) / n_threads;
 
+  int g_idx = 0;
   for (int task = t0; task < t1; ++task) {
-    const int bn = task % nb_w13;
-    const int rem = task / nb_w13;
-    const int proj = rem & 1;
-    const int g_idx = rem >> 1;
-
+    while (g_idx + 1 < n_groups &&
+           task >= job.groups[static_cast<size_t>(g_idx + 1)].w13_task_off) {
+      ++g_idx;
+    }
     const ExpertGroup& g = job.groups[static_cast<size_t>(g_idx)];
+    const int active_nb = (g.blk_end - g.blk_start) * 8;
+    if (active_nb <= 0) continue;
+    const int local_t = task - g.w13_task_off;
+    const int proj = local_t / active_nb;
+    const int bn = g.blk_start * 8 + (local_t % active_nb);
+
     const uint8_t* slab = job.cold_packed + static_cast<int64_t>(g.cold_idx) * job.slab_bytes;
     const uint32_t* tr = reinterpret_cast<const uint32_t*>(slab + job.off0) + (proj ? w1_words : 0);
     const int x_proj = (job.num_suh_projs == 1) ? 0 : proj;
@@ -887,6 +894,10 @@ static void run_w13_epilogue_slice_avx512(ColdMoeJob& job, int tid, int n_thread
 
   for (int g_idx = 0; g_idx < n_groups; ++g_idx) {
     const ExpertGroup& g = job.groups[static_cast<size_t>(g_idx)];
+    const int i_start = g.blk_start * 128;
+    const int i_end = g.blk_end * 128;
+    const int active_inter = i_end - i_start;
+    if (active_inter <= 0) continue;
     const uint8_t* slab = job.cold_packed + static_cast<int64_t>(g.cold_idx) * job.slab_bytes;
     const uint16_t* w13_svh = reinterpret_cast<const uint16_t*>(slab + job.off3);
     const uint16_t* w2_suh = reinterpret_cast<const uint16_t*>(slab + job.off4);
@@ -896,13 +907,13 @@ static void run_w13_epilogue_slice_avx512(ColdMoeJob& job, int tid, int n_thread
       float* g_vec = job.gu_buf.data() + g.gu_off + static_cast<int64_t>(t) * inter;
       float* u_vec = job.gu_buf.data() + g.gu_off + static_cast<int64_t>(g.m + t) * inter;
 
-      for (int blk = 0; blk < inter; blk += 128) {
+      for (int blk = i_start; blk < i_end; blk += 128) {
         fwht128_avx512_inplace(g_vec + blk);
         fwht128_avx512_inplace(u_vec + blk);
       }
 
       const float rw = job.rws[static_cast<size_t>(g.tok_off + t)];
-      for (int i = 0; i < inter; i += 16) {
+      for (int i = i_start; i < i_end; i += 16) {
         __m512 gv = _mm512_mul_ps(
             _mm512_loadu_ps(g_vec + i),
             _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w13_svh + i))));
@@ -926,25 +937,25 @@ static void run_w13_epilogue_slice_avx512(ColdMoeJob& job, int tid, int n_thread
           const float silu_g = gf / (1.0f + std::exp(-gf));
           oa[j] = silu_g * uf * rw * sua[j];
         }
-        _mm512_storeu_ps(tmp_inter.data() + i, _mm512_load_ps(oa));
+        _mm512_storeu_ps(tmp_inter.data() + (i - i_start), _mm512_load_ps(oa));
       }
 
-      for (int blk = 0; blk < inter; blk += 128) {
+      for (int blk = 0; blk < active_inter; blk += 128) {
         fwht128_avx512_inplace(tmp_inter.data() + blk);
       }
 #if defined(__AVX512BF16__)
       if (use_bf16_for_m(g.m)) {
         uint16_t* ip_bf16 =
             reinterpret_cast<uint16_t*>(job.inter_pack_buf.data() + g.inter_off) +
-            static_cast<int64_t>(t) * inter;
+            static_cast<int64_t>(t) * active_inter;
         job.inter_sum_buf[static_cast<size_t>(g.tok_off + t)] =
-            pack_and_sum_bf16(tmp_inter.data(), ip_bf16, inter);
+            pack_and_sum_bf16(tmp_inter.data(), ip_bf16, active_inter);
       } else
 #endif
       {
-        float* ip = job.inter_pack_buf.data() + g.inter_off + static_cast<int64_t>(t) * inter;
+        float* ip = job.inter_pack_buf.data() + g.inter_off + static_cast<int64_t>(t) * active_inter;
         job.inter_sum_buf[static_cast<size_t>(g.tok_off + t)] =
-            pack_and_sum_fp32(tmp_inter.data(), ip, inter);
+            pack_and_sum_fp32(tmp_inter.data(), ip, active_inter);
       }
     }
   }
@@ -952,7 +963,6 @@ static void run_w13_epilogue_slice_avx512(ColdMoeJob& job, int tid, int n_thread
 
 template <int K2>
 static void run_w2_slice_k2(ColdMoeJob& job, int tid, int n_threads) {
-  const int kb_w2 = job.inter_local / 16;
   const int nb_w2 = job.hidden_size / 16;
   const int n_blk128 = job.hidden_size / 128;
   const int b0 = (n_blk128 * tid) / n_threads;
@@ -978,8 +988,11 @@ static void run_w2_slice_k2(ColdMoeJob& job, int tid, int n_threads) {
   const int n_groups = static_cast<int>(job.groups.size());
   for (int g_idx = 0; g_idx < n_groups; ++g_idx) {
     const ExpertGroup& g = job.groups[static_cast<size_t>(g_idx)];
+    const int active_kb = (g.blk_end - g.blk_start) * 8;
+    if (active_kb <= 0) continue;
     const uint8_t* slab = job.cold_packed + static_cast<int64_t>(g.cold_idx) * job.slab_bytes;
-    const uint32_t* w2_tr = reinterpret_cast<const uint32_t*>(slab + job.off1);
+    const uint32_t* w2_tr = reinterpret_cast<const uint32_t*>(slab + job.off1) +
+                            static_cast<int64_t>(g.blk_start * 8) * nb_w2 * (4 * K2);
     const uint16_t* w2_svh = reinterpret_cast<const uint16_t*>(slab + job.off5);
     const float* ip = job.inter_pack_buf.data() + g.inter_off;
     const float* isum = job.inter_sum_buf.data() + g.tok_off;
@@ -991,7 +1004,7 @@ static void run_w2_slice_k2(ColdMoeJob& job, int tid, int n_threads) {
         const uint16_t* ip_bf16 = reinterpret_cast<const uint16_t*>(ip);
         for (int sub = 0; sub < 8; ++sub) {
           gemv_ntile_multi_m_bf16<K2>(
-              w2_tr, kb_w2, nb_w2, bn_base + sub, ip_bf16, isum, g.m,
+              w2_tr, active_kb, nb_w2, bn_base + sub, ip_bf16, isum, g.m,
               y_blk.data(), 128, sub * 16);
         }
       } else
@@ -999,7 +1012,7 @@ static void run_w2_slice_k2(ColdMoeJob& job, int tid, int n_threads) {
       {
         for (int sub = 0; sub < 8; ++sub) {
           gemv_ntile_multi_m<K2>(
-              w2_tr, kb_w2, nb_w2, bn_base + sub, ip, isum, g.m,
+              w2_tr, active_kb, nb_w2, bn_base + sub, ip, isum, g.m,
               y_blk.data(), 128, sub * 16);
         }
       }

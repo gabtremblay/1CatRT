@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1CatRT V2 — DeepSeek-V4.1 Hybrid Tiered EXL3 MoE Execution Engine:
-//   - Decode n <= 3: Zero-Sync GPU-Doorbell (CUDA-Graph capturable)
-//   - Decode 4 <= n <= 24: Dual-Lane GPU-Grouped + Async AVX-512 + LRU=9 promotion
-//   - Prefill n > 24: Dual-Lane GPU cuBLAS TensorCore + Async AVX-512 BF16 (m >= 4)
+//   - Decode n <= 3 (configurable): Zero-Sync GPU-Doorbell + UVA GPU/CPU H128 Cold-Share (CUDA-Graph capturable)
+//   - Decode 4 <= n <= 24: Dual-Lane GPU-Grouped + Async AVX-512/AVX2 + LRU=9 promotion
+//   - Prefill n > 24: Dual-Lane GPU cuBLAS TensorCore (most-rows-first cold H2D) + Async CPU
 //   - YOCO LAST_ROWS=512 tail trimming on final layer when only tail logits are needed.
 
 use std::ptr;
@@ -38,7 +38,7 @@ use super::types::{
 
 impl DeepseekV41Rank {
     /// Prepares the EXL3 bank before a step or graph replay: disarms doorbell, drains Strata
-    /// seen-ring promotions outside any active spin, then arms doorbell iff `num_tokens <= 3`.
+    /// seen-ring promotions outside any active spin, then arms doorbell iff `num_tokens <= cap`.
     pub(super) fn prepare_exl3_for_step(
         &mut self,
         num_tokens: usize,
@@ -444,7 +444,7 @@ impl DeepseekV41Rank {
         }
     }
 
-    /// Regime 1 (`n <= 3`): Zero-Sync GPU-Doorbell (CUDA-Graph capturable!).
+    /// Regime 1 (`n <= doorbell_max_tokens`, default 3): Zero-Sync GPU-Doorbell (CUDA-Graph capturable!).
     fn run_exl3_doorbell_decode(
         &mut self,
         local_layer: usize,
@@ -496,7 +496,7 @@ impl DeepseekV41Rank {
         bank.doorbell.hot_wait_add(&exec_desc, stream)
     }
 
-    /// Regime 2 (`4 <= n <= 24`): Dual-Lane GPU-Grouped + Async AVX-512 Cold Pool + LRU=9.
+    /// Regime 2 (`doorbell_max_tokens < n <= 24`): Dual-Lane GPU-Grouped + Async CPU Cold Pool + LRU=9.
     fn run_exl3_dual_lane_decode(
         &mut self,
         local_layer: usize,

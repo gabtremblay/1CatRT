@@ -282,6 +282,15 @@ impl Exl3TieredBank {
         if self.pending_strata_swaps.is_empty() || !self.ev_strata_d2h_done.is_ready()? {
             return Ok(0);
         }
+        // When UVA GPU cold-sharing is active, ensure any prior GPU work on `stream` has
+        // finished reading `layer.cold_slabs` before CPU overwrites the evicted cold slot.
+        // In steady-state decode `stream` is already idle after sampling D2H (0 ms fast path).
+        if self.doorbell_gpu_share_active {
+            ops_mem::event_record(&self.ev_strata_compute_done, stream)?;
+            if !self.ev_strata_compute_done.is_ready()? {
+                self.ev_strata_compute_done.sync()?;
+            }
+        }
 
         let h2d_bounce_off = (EXL3_H2D_RING_SLOTS + 1) * self.max_slab_bytes;
         let count = self.pending_strata_swaps.len();
@@ -600,7 +609,10 @@ impl Exl3TieredBank {
         self.last_strata_eval_round = self.strata_round;
 
         let cadence = resolve_strata_cadence(self.hit_ema);
-        let max_ops = cadence.max_swaps_per_step.min(EXL3_STRATA_BATCH);
+        let max_ops = cadence
+            .max_swaps_per_step
+            .min(self.strata_max_swaps)
+            .min(EXL3_STRATA_BATCH);
         if !self.pending_strata_swaps.is_empty() {
             return Ok(());
         }

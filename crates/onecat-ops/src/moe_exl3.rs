@@ -5,17 +5,45 @@
 
 use anyhow::{Result, bail};
 use onecat_sys::ffi::{
-    OnecatMoeExl3CpuJobDesc, OnecatMoeExl3CpuLayerDesc, OnecatMoeExl3CpuPool,
-    OnecatMoeExl3CpuPoolConfigDesc, OnecatMoeExl3DecodeGroupedDesc, OnecatMoeExl3Doorbell,
-    OnecatMoeExl3DoorbellBeginDesc, OnecatMoeExl3DoorbellExecDesc, OnecatMoeExl3Had128Desc,
-    OnecatMoeExl3PrefillEpilogueDesc, OnecatMoeExl3PrefillGatherDesc,
-    OnecatMoeExl3PrefillScatterDesc, OnecatMoeExl3ReconstructDesc,
+    ONECAT_EXL3_DOORBELL_SHARE_FIXED, ONECAT_EXL3_DOORBELL_SHARE_LEARN,
+    ONECAT_EXL3_DOORBELL_SHARE_OFF, OnecatMoeExl3CpuJobDesc, OnecatMoeExl3CpuLayerDesc,
+    OnecatMoeExl3CpuPool, OnecatMoeExl3CpuPoolConfigDesc, OnecatMoeExl3DecodeGroupedDesc,
+    OnecatMoeExl3Doorbell, OnecatMoeExl3DoorbellBeginDesc, OnecatMoeExl3DoorbellColdLayerDesc,
+    OnecatMoeExl3DoorbellExecDesc, OnecatMoeExl3Had128Desc, OnecatMoeExl3PrefillEpilogueDesc,
+    OnecatMoeExl3PrefillGatherDesc, OnecatMoeExl3PrefillScatterDesc, OnecatMoeExl3ReconstructDesc,
     OnecatMoeExl3ReconstructExpertDesc, OnecatMoeExl3SlabTransferDesc, OnecatStream,
 };
 use onecat_sys::{Session, check, ffi};
 
 use crate::host::{HostMutPtr, HostPtr};
 use crate::mem::{DeviceMutPtr, DevicePtr};
+
+/// GPU-side UVA cold-expert sharing policy for `Exl3Doorbell`.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Exl3DoorbellGpuShare {
+    /// Disable GPU-side cold-expert sharing (100% CPU cold pool).
+    Off,
+    /// Online hysteresis auto-balancer (`RAM_SHARE=learn` equivalent on H128 blocks).
+    Learn,
+    /// Fixed percentage (`0..=100`) of cold H128 blocks executed on GPU over UVA/PCIe.
+    Fixed(i32),
+}
+
+impl Exl3DoorbellGpuShare {
+    #[inline]
+    pub fn is_active(self) -> bool {
+        !matches!(self, Self::Off | Self::Fixed(0))
+    }
+
+    #[inline]
+    pub fn as_display(self) -> String {
+        match self {
+            Self::Off => "off".to_string(),
+            Self::Learn => "learn".to_string(),
+            Self::Fixed(pct) => format!("fixed({pct}%)"),
+        }
+    }
+}
 
 /// Snapshot of GPU-Doorbell fault & Strata seen-ring sequence counters.
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
@@ -110,6 +138,30 @@ impl Exl3Doorbell {
             )
         })?;
         Ok((n_seen.max(0) as usize, n_hot.max(0) as usize))
+    }
+
+    /// Registers a pinned+mapped cold-expert host slab for UVA GPU-side cold sharing.
+    /// Returns `Ok(true)` if the host slab has a valid GPU UVA device pointer, or `Ok(false)`
+    /// if the buffer is not device-mapped (gracefully leaving that layer CPU-only).
+    #[inline]
+    pub fn register_cold_layer(&self, desc: &OnecatMoeExl3DoorbellColdLayerDesc) -> Result<bool> {
+        let mut mapped = false;
+        check(unsafe {
+            ffi::onecat_moe_exl3_doorbell_register_cold_layer(self.raw, desc, &mut mapped)
+        })?;
+        Ok(mapped)
+    }
+
+    /// Configures GPU-side UVA cold-expert sharing mode (`Off`, `Learn`, or `Fixed(pct)`).
+    #[inline]
+    pub fn set_gpu_share(&self, policy: Exl3DoorbellGpuShare) -> Result<()> {
+        let (mode, pct) = match policy {
+            Exl3DoorbellGpuShare::Off => (ONECAT_EXL3_DOORBELL_SHARE_OFF, 0),
+            Exl3DoorbellGpuShare::Learn => (ONECAT_EXL3_DOORBELL_SHARE_LEARN, 0),
+            Exl3DoorbellGpuShare::Fixed(p) => (ONECAT_EXL3_DOORBELL_SHARE_FIXED, p.clamp(0, 100)),
+        };
+        check(unsafe { ffi::onecat_moe_exl3_doorbell_set_gpu_share(self.raw, mode, pct) })?;
+        Ok(())
     }
 }
 
@@ -536,6 +588,36 @@ impl Exl3CpuJobArgs<'_> {
             off5_w2_svh: self.offsets[5],
             swiglu_limit: self.geom.swiglu_limit,
         })
+    }
+}
+
+/// Typed arguments to register a pinned host cold slab for UVA GPU cold-sharing.
+#[derive(Copy, Clone, Debug)]
+pub struct Exl3DoorbellColdLayerArgs {
+    pub layer_id: i32,
+    pub cold_packed: HostPtr,
+    pub slab_bytes: usize,
+    pub num_cold: i32,
+    pub inter_size: i32,
+    pub offsets: [usize; 6],
+}
+
+impl Exl3DoorbellColdLayerArgs {
+    #[inline]
+    pub fn to_desc(self) -> OnecatMoeExl3DoorbellColdLayerDesc {
+        OnecatMoeExl3DoorbellColdLayerDesc {
+            layer_id: self.layer_id,
+            cold_packed: self.cold_packed.as_ptr().cast(),
+            slab_bytes: self.slab_bytes,
+            num_cold: self.num_cold,
+            inter_size: self.inter_size,
+            off0_w13_tr: self.offsets[0],
+            off1_w2_tr: self.offsets[1],
+            off2_w13_suh: self.offsets[2],
+            off3_w13_svh: self.offsets[3],
+            off4_w2_suh: self.offsets[4],
+            off5_w2_svh: self.offsets[5],
+        }
     }
 }
 

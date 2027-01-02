@@ -220,6 +220,10 @@ pub(super) fn partition_prefill_cold_experts(
             u_toks.clear();
             n as i32
         };
+        // Order GPU-staged cold experts descending by row count (most rows first) so heavy
+        // TensorCore GEMMs run first and fully hide async PCIe H2D slab prefetching.
+        gpu_cold_small.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        gpu_cold_stage_list.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
         return PrefillCpuPlan {
             cold_toks,
             cold_cidxs,
@@ -249,6 +253,8 @@ pub(super) fn partition_prefill_cold_experts(
             gpu_cold_stage_list.push((cidx, off, len));
         }
     }
+    gpu_cold_small.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    gpu_cold_stage_list.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
     PrefillCpuPlan {
         cold_toks,
         cold_cidxs,
@@ -380,6 +386,23 @@ mod tests {
         }
         assert_eq!(plan.gpu_cold_small, vec![(2, 5, 3)]);
         assert!(plan.gpu_cold_stage_list.is_empty());
+    }
+
+    #[test]
+    fn gpu_cold_stage_list_is_ordered_most_rows_first() {
+        let flat_toks = [0i64; 100];
+        let flat_ws = [1.0f32; 100];
+        // Input cold_all is ascending by len: 12, 25, 50 (all > small_gemv_max_m=10).
+        let cold_all = [(0usize, 0usize, 12usize), (1, 12, 25), (2, 37, 50)];
+        let plan = partition_prefill_cold_experts(
+            &cold_all, &flat_toks, &flat_ws, 1024, false, false, 0, 64, 512, 10,
+        );
+        let lens: Vec<usize> = plan
+            .gpu_cold_stage_list
+            .iter()
+            .map(|&(_, _, l)| l)
+            .collect();
+        assert_eq!(lens, vec![50, 25, 12]);
     }
 
     #[test]

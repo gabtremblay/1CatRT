@@ -10548,6 +10548,44 @@ impl Default for OnecatMoeExl3DoorbellExecDesc {
     }
 }
 
+pub const ONECAT_EXL3_DOORBELL_SHARE_OFF: i32 = 0;
+pub const ONECAT_EXL3_DOORBELL_SHARE_LEARN: i32 = 1;
+pub const ONECAT_EXL3_DOORBELL_SHARE_FIXED: i32 = 2;
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeExl3DoorbellColdLayerDesc {
+    pub layer_id: i32,
+    pub cold_packed: *const u8,
+    pub slab_bytes: usize,
+    pub num_cold: i32,
+    pub inter_size: i32,
+    pub off0_w13_tr: usize,
+    pub off1_w2_tr: usize,
+    pub off2_w13_suh: usize,
+    pub off3_w13_svh: usize,
+    pub off4_w2_suh: usize,
+    pub off5_w2_svh: usize,
+}
+
+impl Default for OnecatMoeExl3DoorbellColdLayerDesc {
+    fn default() -> Self {
+        Self {
+            layer_id: 0,
+            cold_packed: std::ptr::null(),
+            slab_bytes: 0,
+            num_cold: 0,
+            inter_size: 0,
+            off0_w13_tr: 0,
+            off1_w2_tr: 0,
+            off2_w13_suh: 0,
+            off3_w13_svh: 0,
+            off4_w2_suh: 0,
+            off5_w2_svh: 0,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct OnecatMoeExl3CpuPoolConfigDesc {
@@ -10745,6 +10783,16 @@ crate::onecat_ffi_dispatch! {
         cap: i32,
         out_n_seen: *mut i32,
         out_n_hot: *mut i32,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_doorbell_register_cold_layer(
+        db: OnecatMoeExl3Doorbell,
+        desc: *const OnecatMoeExl3DoorbellColdLayerDesc,
+        out_uva_mapped: *mut bool,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_doorbell_set_gpu_share(
+        db: OnecatMoeExl3Doorbell,
+        mode: i32,
+        fixed_pct: i32,
     ) -> OnecatStatus;
     pub fn onecat_moe_exl3_cpu_pool_create(
         cfg: *const OnecatMoeExl3CpuPoolConfigDesc,

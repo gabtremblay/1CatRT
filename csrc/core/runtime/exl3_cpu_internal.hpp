@@ -22,6 +22,9 @@ struct ExpertGroup {
   int32_t cold_idx = 0;
   int32_t m = 0;
   int32_t tok_off = 0;
+  int32_t blk_start = 0;
+  int32_t blk_end = 0;
+  int32_t w13_task_off = 0;
   int64_t xrot_off = 0;
   int64_t gu_off = 0;
   int64_t inter_off = 0;
@@ -43,6 +46,7 @@ struct ColdMoeJob {
   int num_suh_projs = 1;
   int hidden_size = 5120;
   int inter_local = 640;
+  int total_w13_tasks = 0;
   float swiglu_limit = 10.0f;
   uint32_t tok_mask = 0;
 

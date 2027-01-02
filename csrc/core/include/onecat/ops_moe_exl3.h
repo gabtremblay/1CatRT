@@ -226,6 +226,33 @@ OnecatStatus onecat_moe_exl3_doorbell_copy_seen(
     OnecatMoeExl3Doorbell db, uint32_t round_seq, int32_t layer_id,
     int32_t* out_eids, int32_t cap, int32_t* out_n_seen, int32_t* out_n_hot);
 
+enum {
+  ONECAT_EXL3_DOORBELL_SHARE_OFF = 0,
+  ONECAT_EXL3_DOORBELL_SHARE_LEARN = 1,
+  ONECAT_EXL3_DOORBELL_SHARE_FIXED = 2,
+};
+
+typedef struct OnecatMoeExl3DoorbellColdLayerDesc {
+  int32_t layer_id;
+  const uint8_t* cold_packed; // Host pinned+mapped [num_cold, slab_bytes]
+  size_t slab_bytes;
+  int32_t num_cold;
+  int32_t inter_size;         // Divisible by 128
+  size_t off0_w13_tr;
+  size_t off1_w2_tr;
+  size_t off2_w13_suh;
+  size_t off3_w13_svh;
+  size_t off4_w2_suh;
+  size_t off5_w2_svh;
+} OnecatMoeExl3DoorbellColdLayerDesc;
+
+OnecatStatus onecat_moe_exl3_doorbell_register_cold_layer(
+    OnecatMoeExl3Doorbell db, const OnecatMoeExl3DoorbellColdLayerDesc* desc,
+    bool* out_uva_mapped);
+
+OnecatStatus onecat_moe_exl3_doorbell_set_gpu_share(
+    OnecatMoeExl3Doorbell db, int32_t mode, int32_t fixed_pct);
+
 // ---- Per-Rank Host AVX-512 / BF16 Cold-Expert Worker Pool ----
 
 typedef struct OnecatMoeExl3CpuPoolConfigDesc {

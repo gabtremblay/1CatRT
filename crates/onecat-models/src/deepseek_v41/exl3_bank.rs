@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe_exl3::{
     Exl3BankMutPtrs, Exl3BankPtrs, Exl3CpuIsa, Exl3CpuLayerArgs, Exl3CpuPool, Exl3Doorbell,
-    Exl3LayerGeometry,
+    Exl3DoorbellColdLayerArgs, Exl3DoorbellGpuShare, Exl3LayerGeometry,
 };
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, HostPtr, OnecatStream, PinnedBuf, Session,
@@ -50,6 +50,37 @@ fn parse_exl3_cpu_isa_env() -> Result<Exl3CpuIsa> {
                 bail!("invalid ONECAT_EXL3_CPU_ISA='{other}' (expected auto|avx512|avx2|scalar)")
             }
         },
+    }
+}
+
+pub(super) fn parse_exl3_doorbell_gpu_share_str(raw: &str) -> Result<Exl3DoorbellGpuShare> {
+    let s = raw.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "" | "learn" | "auto" => Ok(Exl3DoorbellGpuShare::Learn),
+        "0" | "off" | "false" | "none" => Ok(Exl3DoorbellGpuShare::Off),
+        _ => {
+            let trimmed = s.strip_suffix('%').unwrap_or(&s);
+            let pct = trimmed.parse::<i32>().map_err(|_| {
+                anyhow::anyhow!(
+                    "invalid ONECAT_EXL3_DOORBELL_GPU_SHARE='{raw}' (expected learn|off|0..=100)"
+                )
+            })?;
+            if !(0..=100).contains(&pct) {
+                bail!("invalid ONECAT_EXL3_DOORBELL_GPU_SHARE='{raw}' (expected 0..=100)");
+            }
+            if pct == 0 {
+                Ok(Exl3DoorbellGpuShare::Off)
+            } else {
+                Ok(Exl3DoorbellGpuShare::Fixed(pct))
+            }
+        }
+    }
+}
+
+fn parse_exl3_doorbell_gpu_share_env() -> Result<Exl3DoorbellGpuShare> {
+    match std::env::var("ONECAT_EXL3_DOORBELL_GPU_SHARE") {
+        Err(_) => Ok(Exl3DoorbellGpuShare::Learn),
+        Ok(raw) => parse_exl3_doorbell_gpu_share_str(&raw),
     }
 }
 
@@ -435,6 +466,7 @@ pub(super) struct Exl3TieredBank {
     pub(super) dl_scratch: super::exl3_strata::DualLaneScratch,
     pub(super) tile_pairs: Vec<(i32, i32)>,
     pub(super) doorbell_max_tokens: i32,
+    pub(super) doorbell_gpu_share_active: bool,
     pub(super) doorbell_armed: bool,
     pub(super) last_seen_round: u32,
     pub(super) lru_tick: u64,
@@ -442,6 +474,7 @@ pub(super) struct Exl3TieredBank {
     pub(super) last_strata_eval_round: u64,
     pub(super) hit_ema: f32,
     pub(super) strata_enabled: bool,
+    pub(super) strata_max_swaps: usize,
     pub(super) total_strata_swaps: u64,
     pub(super) prefill_cpu_frac: f32,
     pub(super) prefill_cpu_max_n: usize,
@@ -625,6 +658,7 @@ impl Exl3TieredBank {
         let cpu_pool = Exl3CpuPool::new_with_isa(n_th, decode_th, &cpu_ids, requested_isa)?;
         let active_cpu_isa = cpu_pool.active_isa();
         let avx2_prefill_max_m = env_usize("ONECAT_EXL3_AVX2_PREFILL_MAX_M", 3);
+        let requested_gpu_share = parse_exl3_doorbell_gpu_share_env()?;
         let doorbell = Exl3Doorbell::new(sess)?;
         cpu_pool.attach_doorbell(Some(&doorbell), EXL3_DOORBELL_SPIN_US)?;
 
@@ -648,6 +682,7 @@ impl Exl3TieredBank {
         let slot_map_stride_bytes = (num_experts * 4).next_multiple_of(256);
         let d_slot_maps = sess.alloc_buffer((n_local * slot_map_stride_bytes).max(256))?;
         let mut layers = Vec::with_capacity(n_local);
+        let mut uva_mapped_layers = 0usize;
         let mut rem_pin_bytes = pin_budget_bytes;
         let mut scratch = Vec::with_capacity(4 * 1024 * 1024);
 
@@ -730,6 +765,20 @@ impl Exl3TieredBank {
                 }
                 .to_desc();
                 cpu_pool.register_layer(&ldesc)?;
+                if cold_slabs.is_pinned() {
+                    let cl_desc = Exl3DoorbellColdLayerArgs {
+                        layer_id: lid as i32,
+                        cold_packed: HostPtr::from_slice(cold_slabs.as_slice()),
+                        slab_bytes: layout.slab_bytes,
+                        num_cold: n_cold as i32,
+                        inter_size: inter_local as i32,
+                        offsets,
+                    }
+                    .to_desc();
+                    if doorbell.register_cold_layer(&cl_desc)? {
+                        uva_mapped_layers += 1;
+                    }
+                }
             }
 
             layers.push(Exl3LayerBank {
@@ -798,6 +847,20 @@ impl Exl3TieredBank {
 
         ops_mem::stream_sync(stream)?;
         let free_vram_after = device_free_vram(sess.device_id())? as usize;
+        let effective_gpu_share = if uva_mapped_layers > 0 {
+            requested_gpu_share
+        } else {
+            Exl3DoorbellGpuShare::Off
+        };
+        doorbell.set_gpu_share(effective_gpu_share)?;
+        let doorbell_max_tokens = (env_usize(
+            "ONECAT_EXL3_DOORBELL_MAX_TOKENS",
+            EXL3_DOORBELL_DEFAULT_MAX_TOKENS as usize,
+        ) as i32)
+            .clamp(1, EXL3_DUAL_LANE_MAX_TOKENS);
+        let strata_max_swaps = env_usize("ONECAT_EXL3_STRATA_MAX_SWAPS", EXL3_STRATA_BATCH)
+            .clamp(1, EXL3_STRATA_BATCH);
+
         let total_hot: usize = layers.iter().map(|l| l.n_hot).sum();
         let total_cold: usize = layers.iter().map(|l| l.n_cold).sum();
         let pinned_layers = layers.iter().filter(|l| l.cold_slabs.is_pinned()).count();
@@ -809,6 +872,10 @@ impl Exl3TieredBank {
             total_lru = solved.total_lru_slots,
             total_cold,
             pinned_layers,
+            uva_mapped_layers,
+            doorbell_max_tokens,
+            doorbell_gpu_share = effective_gpu_share.as_display(),
+            strata_max_swaps,
             pin_budget_gib = format_args!("{:.2}", pin_budget_bytes as f64 / 1_073_741_824.0),
             kv_reserve_gb = format_args!("{:.2}", solved.kv_reserve_gb),
             free_vram_before_mib = free_vram_before / (1024 * 1024),
@@ -849,11 +916,8 @@ impl Exl3TieredBank {
             pending_strata_swaps: Vec::with_capacity(EXL3_STRATA_BATCH),
             dl_scratch: super::exl3_strata::DualLaneScratch::with_capacity(max_routes),
             tile_pairs: Vec::with_capacity(max_routes),
-            doorbell_max_tokens: (env_usize(
-                "ONECAT_EXL3_DOORBELL_MAX_TOKENS",
-                EXL3_DOORBELL_DEFAULT_MAX_TOKENS as usize,
-            ) as i32)
-                .clamp(1, EXL3_DUAL_LANE_MAX_TOKENS),
+            doorbell_max_tokens,
+            doorbell_gpu_share_active: effective_gpu_share.is_active(),
             doorbell_armed: false,
             last_seen_round: 0,
             lru_tick: 0,
@@ -863,6 +927,7 @@ impl Exl3TieredBank {
             strata_enabled: std::env::var("ONECAT_EXL3_STRATA")
                 .ok()
                 .is_none_or(|v| !matches!(v.trim(), "0" | "false" | "off")),
+            strata_max_swaps,
             total_strata_swaps: 0,
             prefill_cpu_frac: 0.54,
             prefill_cpu_max_n: env_usize("ONECAT_EXL3_PREFILL_CPU_MAX_N", 16384),
@@ -972,6 +1037,36 @@ mod tests {
         }
         all.sort_unstable();
         assert_eq!(all, (0..24).collect::<Vec<i32>>());
+    }
+
+    #[test]
+    fn doorbell_gpu_share_env_parses_learn_off_and_fixed_percentages() {
+        assert_eq!(
+            parse_exl3_doorbell_gpu_share_str("").unwrap(),
+            Exl3DoorbellGpuShare::Learn
+        );
+        assert_eq!(
+            parse_exl3_doorbell_gpu_share_str("learn").unwrap(),
+            Exl3DoorbellGpuShare::Learn
+        );
+        assert_eq!(
+            parse_exl3_doorbell_gpu_share_str("off").unwrap(),
+            Exl3DoorbellGpuShare::Off
+        );
+        assert_eq!(
+            parse_exl3_doorbell_gpu_share_str("0").unwrap(),
+            Exl3DoorbellGpuShare::Off
+        );
+        assert_eq!(
+            parse_exl3_doorbell_gpu_share_str("50").unwrap(),
+            Exl3DoorbellGpuShare::Fixed(50)
+        );
+        assert_eq!(
+            parse_exl3_doorbell_gpu_share_str("100%").unwrap(),
+            Exl3DoorbellGpuShare::Fixed(100)
+        );
+        assert!(parse_exl3_doorbell_gpu_share_str("101").is_err());
+        assert!(parse_exl3_doorbell_gpu_share_str("invalid").is_err());
     }
 
     #[test]

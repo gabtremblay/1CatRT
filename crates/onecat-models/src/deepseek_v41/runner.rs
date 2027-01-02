@@ -516,9 +516,20 @@ impl ModelRunner for DeepseekV41Rank {
     fn spec_verify_cost_slopes(&self) -> Option<[f64; 5]> {
         // Tiered EXL3 incurs ~+34% extra verify cost per extra token from CPU cold-expert misses
         // scaling linearly with verified tokens (vs +5.5% on dense HBM-resident V100 models).
-        self.exl3_bank
-            .as_ref()
-            .map(|_| [0.34, 0.38, 0.42, 0.46, 0.50])
+        // Allow optional env tuning via `ONECAT_EXL3_SPEC_COST_SLOPES="s1,s2,s3,s4,s5"`.
+        self.exl3_bank.as_ref().map(|_| {
+            if let Ok(raw) = std::env::var("ONECAT_EXL3_SPEC_COST_SLOPES") {
+                let vals: Vec<f64> = raw
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .collect();
+                if vals.len() == 5 {
+                    return [vals[0], vals[1], vals[2], vals[3], vals[4]];
+                }
+            }
+            [0.34, 0.38, 0.42, 0.46, 0.50]
+        })
     }
 
     #[inline]
